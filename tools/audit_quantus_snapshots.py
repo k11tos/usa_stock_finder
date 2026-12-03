@@ -58,15 +58,22 @@ class Inventory:  # pylint: disable=too-many-instance-attributes
     duplicate_rows: int | None = None
     error: str | None = None
     symbols: set[str] = field(default_factory=set, repr=False)
+    ordered_symbols: list[str] = field(default_factory=list, repr=False)
 
 
-def _timestamp(value: object) -> datetime:
+def parse_timestamp(value: object) -> datetime:
+    """Parse a timestamp with an explicit, known offset and normalize to UTC."""
     if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value) or value.endswith("-00:00"):
         raise AuditError("invalid_timestamp")
     try:
         return datetime.fromisoformat(value).astimezone(UTC)
     except (ValueError, OverflowError):
         raise AuditError("invalid_timestamp") from None
+
+
+def is_canonical_symbol(value: str) -> bool:
+    """Check an already normalized ticker against the archive's syntax."""
+    return "." not in value and _TICKER.fullmatch(value) is not None
 
 
 def _iso(value: date | datetime | None) -> str | None:
@@ -90,6 +97,11 @@ def _readable_file(root: Path, value: str) -> Path:
     if not resolved.is_file():
         raise FileNotFoundError
     return resolved
+
+
+def read_external_bytes(path: Path) -> bytes:
+    """Read a file under an external, operator-controlled directory."""
+    return _readable_file(_external_root(path), path.name).read_bytes()
 
 
 def _parse_capture(item: dict) -> Capture:  # pylint: disable=too-many-locals
@@ -117,7 +129,7 @@ def _parse_capture(item: dict) -> Capture:  # pylint: disable=too-many-locals
         except ValueError:
             raise AuditError("invalid_selection_date") from None
     times = [item.get(key) for key in ("available_at", "effective_from", "effective_to")]
-    available, start, end = (_timestamp(value) if value is not None else None for value in times)
+    available, start, end = (parse_timestamp(value) if value is not None else None for value in times)
     return Capture(path, kind, status, selection, available, start, end, len(evidence), digest)
 
 
@@ -142,11 +154,13 @@ def _parse_rows(payload: bytes, result: Inventory) -> None:
             blanks += 1
             continue
         symbol = normalize_symbol(raw).replace(".", "-")
-        if not raw.isascii() or raw.upper().endswith("-US-US") or not _TICKER.fullmatch(symbol):
+        if not raw.isascii() or raw.upper().endswith("-US-US") or not is_canonical_symbol(symbol):
             invalid += 1
             continue
         if symbol in symbols:
             duplicates += 1
+        else:
+            result.ordered_symbols.append(symbol)
         symbols.add(symbol)
     result.row_count = rows
     result.blank_rows = blanks
@@ -301,6 +315,56 @@ def _coverage(intervals: list[tuple[datetime, datetime]], start: datetime, end: 
     return {"window": [_iso(start), _iso(end)], "snapshot_intervals": covered, "snapshot_gaps": gaps}
 
 
+@dataclass(frozen=True)
+class Snapshot:
+    """Private attested capture in original row order and its clipped interval."""
+
+    start: datetime
+    end: datetime
+    symbols: tuple[str, ...]
+    digest: str
+
+
+def _read_archive(manifest: Path) -> tuple:
+    root = _external_root(manifest)
+    payload = _readable_file(root, manifest.name).read_bytes()
+    spec = json.loads(payload.decode("utf-8-sig"))
+    if not isinstance(spec, dict):
+        raise AuditError("invalid_manifest_schema")
+    version = spec.get("schema_version")
+    if not isinstance(version, int) or isinstance(version, bool) or version != _SCHEMA_VERSION:
+        raise AuditError("unsupported_schema_version")
+    start = parse_timestamp(spec.get("coverage_from"))
+    end = parse_timestamp(spec.get("as_of"))
+    if start >= end:
+        raise AuditError("invalid_coverage_window")
+    entries = spec.get("snapshots")
+    if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
+        raise AuditError("invalid_snapshots")
+    captures = [_parse_capture(item) for item in entries]
+    files = [_inventory(root, capture) for capture in captures]
+    return payload, entries, start, end, captures, files
+
+
+def load_snapshots(manifest: Path) -> tuple[tuple[Snapshot, ...], str]:
+    """Read verified, nonoverlapping captures for local simulation."""
+    payload, _, start, stop, captures, files = _read_archive(manifest)
+    reports = [
+        _snapshot_report(capture, file, stop)
+        for capture, file in zip(captures, files, strict=True)
+    ]
+    _intervals(captures, reports)
+    snapshots = {}
+    for capture, file, report in zip(captures, files, reports, strict=True):
+        if report["replay_exclusions"]:
+            continue
+        lower, upper = max(capture.effective_from, start), min(capture.effective_to, stop)
+        if lower < upper:
+            key = (lower, upper, file.byte_sha256)
+            snapshots[key] = Snapshot(lower, upper, tuple(file.ordered_symbols), file.byte_sha256)
+    return tuple(sorted(snapshots.values(), key=lambda item: item.start)), sha256(payload).hexdigest()
+
+
 def audit(manifest: Path | None) -> dict:  # pylint: disable=too-many-locals
     """Read a private manifest and return only aggregate diagnostics."""
     result = {
@@ -316,26 +380,10 @@ def audit(manifest: Path | None) -> dict:  # pylint: disable=too-many-locals
     }
     if manifest is None:
         return result
-    root = _external_root(manifest)
     try:
-        payload = _readable_file(root, manifest.name).read_bytes()
-        spec = json.loads(payload.decode("utf-8-sig"))
+        payload, entries, start, end, captures, files = _read_archive(manifest)
     except FileNotFoundError:
         return result
-    if not isinstance(spec, dict):
-        raise AuditError("invalid_manifest_schema")
-    version = spec.get("schema_version")
-    if not isinstance(version, int) or isinstance(version, bool) or version != _SCHEMA_VERSION:
-        raise AuditError("unsupported_schema_version")
-    start = _timestamp(spec.get("coverage_from"))
-    end = _timestamp(spec.get("as_of"))
-    if start >= end:
-        raise AuditError("invalid_coverage_window")
-    entries = spec.get("snapshots")
-    if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
-        raise AuditError("invalid_snapshots")
-    captures = [_parse_capture(item) for item in entries]
-    files = [_inventory(root, capture) for capture in captures]
     reports = [_snapshot_report(capture, file, end) for capture, file in zip(captures, files, strict=True)]
     comparisons = [_compare(pair, files) for pair in combinations(range(1, len(files) + 1), 2)]
     unions = [
