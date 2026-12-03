@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "coverage_from": "2027-01-04T09:30:00-05:00",
+  "as_of": "2027-07-01T09:30:00-04:00",
+  "snapshots": [
+    {
+      "path": "synthetic_q1.csv.example",
+      "source_kind": "raw",
+      "verification_status": "verified",
+      "selection_date": "2026-12-31",
+      "available_at": "2027-01-02T09:00:00+09:00",
+      "effective_from": "2027-01-04T09:30:00-05:00",
+      "effective_to": "2027-04-05T09:30:00-04:00",
+      "provenance_evidence": [
+        "Synthetic fixture attestation"
+      ],
+      "expected_sha256": "4d1cb8ad4a83fd3fce9ed5920b1cae4c21d3402ad3a7514519703ea2c90fb0fa"
+    },
+    {
+      "path": "synthetic_q2.csv.example",
+      "source_kind": "raw",
+      "verification_status": "verified",
+      "selection_date": "2027-04-02",
+      "available_at": "2027-04-03T09:00:00+09:00",
+      "effective_from": "2027-04-05T09:30:00-04:00",
+      "effective_to": "2027-07-01T09:30:00-04:00",
+      "provenance_evidence": [
+        "Synthetic fixture attestation"
+      ],
+      "expected_sha256": "c6fa4ee4f3afcde99e15bfdb9f015f6c3391a8b5985de947f94da09b53c4f281"
+    },
+    {
+      "path": "synthetic_union.csv.example",
+      "source_kind": "derived",
+      "verification_status": "unverified",
+      "selection_date": null,
+      "available_at": null,
+      "effective_from": null,
+      "effective_to": null,
+      "provenance_evidence": [],
+      "expected_sha256": "67508aea27ba4a553effdffec7c342dc6b807520039fec8054bd134ac615ed60",
+      "component_entries": [
+        1,
+        2
+      ]
+    }
+  ]
+}
