@@ -122,15 +122,15 @@ class TestErrorHandlingIntegration(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             UsaStockFinder(["AAPL", "MSFT"])
 
-    @patch("stock_operations.mojito.KoreaInvestment")
-    def test_stock_api_error_integration(self, mock_korea_investment):
+    @patch("stock_operations._get_broker", return_value=MagicMock())
+    @patch("stock_operations.requests.get")
+    def test_stock_api_error_integration(self, mock_request, _mock_broker):
         """Test stock API error handling integration"""
         from stock_operations import APIError, fetch_us_stock_holdings
 
         # Test API authentication errors - now raises APIError instead of returning empty list
-        mock_broker = MagicMock()
-        mock_broker.fetch_present_balance.return_value = {"rt_cd": "-1", "msg1": "Invalid API key"}
-        mock_korea_investment.return_value = mock_broker
+        mock_request.return_value.status_code = 200
+        mock_request.return_value.json.return_value = {"rt_cd": "-1", "msg1": "Invalid API key"}
 
         # Should raise APIError after all retries fail
         with self.assertRaises(APIError):

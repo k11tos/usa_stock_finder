@@ -954,6 +954,7 @@ class TestMainFunctions(unittest.TestCase):
             {
                 "symbol": "TSLA",
                 "quantity": 20.0,
+                "orderable_quantity": 20.0,
                 "avg_price": 200.0,
                 "current_price": 250.0,
                 "profit_loss": 1000.0,
@@ -984,6 +985,7 @@ class TestMainFunctions(unittest.TestCase):
             {
                 "symbol": "TSLA",
                 "quantity": 10.0,
+                "orderable_quantity": 10.0,
                 "avg_price": 200.0,
                 "current_price": 240.0,
                 "profit_loss": 400.0,
@@ -1006,6 +1008,7 @@ class TestMainFunctions(unittest.TestCase):
             {
                 "symbol": "TSLA",
                 "quantity": 10.0,
+                "orderable_quantity": 10.0,
                 "avg_price": 200.0,
                 "current_price": 245.0,
                 "profit_loss": 450.0,
@@ -1014,6 +1017,7 @@ class TestMainFunctions(unittest.TestCase):
             {
                 "symbol": "AAPL",
                 "quantity": 5.0,
+                "orderable_quantity": 5.0,
                 "avg_price": 180.0,
                 "current_price": 190.0,
                 "profit_loss": 50.0,
@@ -1036,6 +1040,7 @@ class TestMainFunctions(unittest.TestCase):
             {
                 "symbol": "AAPL",
                 "quantity": 5.0,
+                "orderable_quantity": 5.0,
                 "avg_price": 180.0,
                 "current_price": 190.0,
             }
@@ -1054,6 +1059,7 @@ class TestMainFunctions(unittest.TestCase):
             {
                 "symbol": "TSLA",
                 "quantity": 0.0,
+                "orderable_quantity": 0.0,
                 "avg_price": 200.0,
                 "current_price": 240.0,
             }
@@ -1072,6 +1078,7 @@ class TestMainFunctions(unittest.TestCase):
             {
                 "symbol": "TSLA",
                 "quantity": 10.0,
+                "orderable_quantity": 10.0,
                 "avg_price": 200.0,
                 "current_price": 0.0,
             }
@@ -1249,6 +1256,13 @@ class TestMainFunctions(unittest.TestCase):
         self.assertEqual(stale, ["OLD"])
 
 
+def _snapshot(**holdings):
+    return main_module.StockSnapshot(
+        [{"symbol": symbol, "quantity": quantity, "evaluation_amount": 0.0}
+         for symbol, quantity in holdings.items()], {}
+    )
+
+
 class TestMainOrchestrationSmoke(unittest.TestCase):
     """Conservative orchestration smoke tests for main.main()."""
 
@@ -1312,7 +1326,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             mock_execution_window = stack.enter_context(patch("main.is_within_execution_window"))
             mock_validate = stack.enter_context(patch("main.EnvironmentConfig.validate"))
             mock_env_get = stack.enter_context(patch("main.EnvironmentConfig.get"))
-            mock_fetch_holdings = stack.enter_context(patch("main.fetch_us_stock_holdings"))
+            mock_fetch_holdings = stack.enter_context(patch("main.fetch_stock_snapshot"))
             mock_read_csv = stack.enter_context(patch("main.read_csv_first_column"))
             stack.enter_context(
                 patch("main._filter_entry_symbols_by_exchange", side_effect=lambda symbols: symbols)
@@ -1321,7 +1335,6 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             mock_calculate_correlations = stack.enter_context(patch("main.calculate_correlations"))
             mock_select_stocks = stack.enter_context(patch("main.select_stocks"))
             mock_in_cooldown = stack.enter_context(patch("main.is_in_cooldown"))
-            mock_fetch_holdings_detail = stack.enter_context(patch("main.fetch_holdings_detail"))
             mock_evaluate_sell = stack.enter_context(patch("main.evaluate_sell_decisions"))
             mock_calculate_sell_quantities = stack.enter_context(patch("main.calculate_sell_quantities"))
             mock_calculate_investment = stack.enter_context(patch("main.calculate_investment_per_stock"))
@@ -1337,7 +1350,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
                 "TELEGRAM_CHAT_ID": "fake-chat-id",
             }
             mock_env_get.side_effect = env_values.get
-            mock_fetch_holdings.return_value = ["AAPL", "TSLA"]
+            mock_fetch_holdings.return_value = _snapshot(AAPL=1.0, TSLA=2.0)
             mock_read_csv.return_value = ["AAPL", "MSFT"]
 
             mock_finder = MagicMock()
@@ -1358,7 +1371,6 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             mock_select_stocks.return_value = (["MSFT", "TSLA"], ["AAPL", "TSLA"])
             mock_in_cooldown.return_value = False
             stack.enter_context(patch("main.fetch_account_balance", return_value={"buyable_cash": 1000.0}))
-            mock_fetch_holdings_detail.return_value = [{"symbol": "AAPL", "quantity": 1.0}]
             mock_evaluate_sell.return_value = {}
             mock_calculate_sell_quantities.return_value = None
             mock_calculate_investment.return_value = {"MSFT": 500.0}
@@ -1391,7 +1403,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             stack.enter_context(patch("main.is_within_execution_window", return_value=True))
             stack.enter_context(patch("main.EnvironmentConfig.validate"))
             stack.enter_context(patch("main.EnvironmentConfig.get", return_value=None))
-            stack.enter_context(patch("main.fetch_us_stock_holdings", return_value=[]))
+            stack.enter_context(patch("main.fetch_stock_snapshot", return_value=_snapshot()))
             stack.enter_context(patch("main.read_csv_first_column", return_value=["PRTH", "MOMO"]))
             stack.enter_context(patch("main.load_json", return_value=[]))
             stack.enter_context(
@@ -1409,7 +1421,6 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
                 )
             )
             stack.enter_context(patch("main.is_in_cooldown", return_value=False))
-            stack.enter_context(patch("main.fetch_holdings_detail", return_value=[]))
             stack.enter_context(patch("main.evaluate_sell_decisions", return_value={}))
             stack.enter_context(patch("main.calculate_sell_quantities", return_value=None))
             stack.enter_context(patch("main.fetch_account_balance", return_value={"buyable_cash": 1000.0}))
@@ -1509,13 +1520,12 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
                 stack.enter_context(patch("main.is_within_execution_window", return_value=True))
                 stack.enter_context(patch("main.EnvironmentConfig.validate"))
                 stack.enter_context(patch("main.EnvironmentConfig.get", return_value=None))
-                stack.enter_context(patch("main.fetch_us_stock_holdings", return_value=[]))
+                stack.enter_context(patch("main.fetch_stock_snapshot", return_value=_snapshot()))
                 stack.enter_context(patch("main.read_csv_first_column", return_value=[prth, momentum]))
                 stack.enter_context(
                     patch("main._filter_entry_symbols_by_exchange", side_effect=lambda symbols: symbols)
                 )
                 stack.enter_context(patch("main.is_in_cooldown", return_value=False))
-                stack.enter_context(patch("main.fetch_holdings_detail", return_value=[]))
                 stack.enter_context(
                     patch(
                         "main.fetch_account_balance",
@@ -1599,14 +1609,13 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
                 stack.enter_context(patch("main.is_within_execution_window", return_value=True))
                 stack.enter_context(patch("main.EnvironmentConfig.validate"))
                 stack.enter_context(patch("main.EnvironmentConfig.get", return_value=None))
-                stack.enter_context(patch("main.fetch_us_stock_holdings", return_value=[]))
+                stack.enter_context(patch("main.fetch_stock_snapshot", return_value=_snapshot()))
                 stack.enter_context(patch("main.read_csv_first_column", return_value=[symbol]))
                 stack.enter_context(patch("main.load_json", return_value=[symbol]))
                 stack.enter_context(
                     patch("main._filter_entry_symbols_by_exchange", side_effect=lambda symbols: symbols)
                 )
                 stack.enter_context(patch("main.is_in_cooldown", return_value=False))
-                stack.enter_context(patch("main.fetch_holdings_detail", return_value=[]))
                 stack.enter_context(
                     patch(
                         "main.fetch_account_balance",
@@ -1656,7 +1665,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             stack.enter_context(patch("main.is_within_execution_window", return_value=True))
             stack.enter_context(patch("main.EnvironmentConfig.validate"))
             stack.enter_context(patch("main.EnvironmentConfig.get", return_value=None))
-            stack.enter_context(patch("main.fetch_us_stock_holdings", return_value=["AAPL"]))
+            stack.enter_context(patch("main.fetch_stock_snapshot", return_value=_snapshot(AAPL=1.0)))
             stack.enter_context(patch("main.read_csv_first_column", return_value=["AAPL", "NEW1"]))
             stack.enter_context(patch("main.load_json", return_value=["TRACK1"]))
             stack.enter_context(patch("main._filter_entry_symbols_by_exchange", side_effect=lambda symbols: symbols))
@@ -1665,7 +1674,6 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             stack.enter_context(patch("main.select_stocks", return_value=(["AAPL", "NEW1"], [])))
             stack.enter_context(patch("main.is_in_cooldown", return_value=False))
             stack.enter_context(patch("main._filter_buy_candidates_by_special_situation", return_value=(["AAPL"], [])))
-            stack.enter_context(patch("main.fetch_holdings_detail", return_value=[]))
             stack.enter_context(patch("main.evaluate_sell_decisions", return_value={}))
             stack.enter_context(patch("main.calculate_sell_quantities", return_value=None))
             stack.enter_context(patch("main.calculate_investment_per_stock", return_value={"AAPL": 100.0}))
@@ -1831,7 +1839,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             mock_execution_window = stack.enter_context(patch("main.is_within_execution_window"))
             stack.enter_context(patch("main.EnvironmentConfig.validate"))
             stack.enter_context(patch("main.EnvironmentConfig.get", return_value=None))
-            stack.enter_context(patch("main.fetch_us_stock_holdings", return_value=["AAPL"]))
+            stack.enter_context(patch("main.fetch_stock_snapshot", return_value=_snapshot(AAPL=1.0)))
             stack.enter_context(patch("main.read_csv_first_column", return_value=["AAPL", "MSFT"]))
             stack.enter_context(
                 patch("main._filter_entry_symbols_by_exchange", side_effect=lambda symbols: symbols)
@@ -1840,7 +1848,6 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             stack.enter_context(patch("main.calculate_correlations", return_value={"50": {"AAPL": 55.0, "MSFT": 55.0}}))
             stack.enter_context(patch("main.select_stocks", return_value=(["AAPL", "MSFT"], [])))
             mock_in_cooldown = stack.enter_context(patch("main.is_in_cooldown"))
-            stack.enter_context(patch("main.fetch_holdings_detail", return_value=[{"symbol": "AAPL", "quantity": 1.0}]))
             mock_evaluate_sell = stack.enter_context(patch("main.evaluate_sell_decisions", return_value={}))
             stack.enter_context(patch("main.calculate_sell_quantities", return_value=None))
             stack.enter_context(patch("main.calculate_investment_per_stock", return_value={"AAPL": 500.0}))
@@ -1880,7 +1887,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             stack.enter_context(patch("main.is_within_execution_window", return_value=True))
             stack.enter_context(patch("main.EnvironmentConfig.validate"))
             stack.enter_context(patch("main.EnvironmentConfig.get", return_value=None))
-            stack.enter_context(patch("main.fetch_us_stock_holdings", return_value=["AAPL", "TSLA"]))
+            stack.enter_context(patch("main.fetch_stock_snapshot", return_value=_snapshot(AAPL=1.0, TSLA=2.0)))
             stack.enter_context(patch("main.read_csv_first_column", return_value=["AAPL", "MSFT"]))
             stack.enter_context(
                 patch("main._filter_entry_symbols_by_exchange", side_effect=lambda symbols: symbols)
@@ -1889,7 +1896,6 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             stack.enter_context(patch("main.calculate_correlations", return_value={"50": {"AAPL": 60.0, "MSFT": 60.0}}))
             stack.enter_context(patch("main.select_stocks", return_value=(["MSFT"], ["AAPL"])))
             stack.enter_context(patch("main.is_in_cooldown", return_value=False))
-            stack.enter_context(patch("main.fetch_holdings_detail", return_value=[{"symbol": "TSLA", "quantity": 2.0}]))
             stack.enter_context(
                 patch(
                     "main.evaluate_sell_decisions",
@@ -1928,7 +1934,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             self.assertIn("final_saved_items=%d", summary_message)
 
     @patch("main.save_json")
-    @patch("main.fetch_us_stock_holdings")
+    @patch("main.fetch_stock_snapshot")
     @patch("main.EnvironmentConfig.validate")
     @patch("main.is_within_execution_window")
     @patch("main.load_dotenv")

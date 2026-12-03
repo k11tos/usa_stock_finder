@@ -39,7 +39,11 @@ def daily_run(monkeypatch, tmp_path):
     fixed_date = MagicMock()
     fixed_date.today.return_value = date(2026, 8, 26)
     monkeypatch.setattr(main, "date", fixed_date)
-    monkeypatch.setattr(main, "fetch_us_stock_holdings", lambda: ["HELD", "TSLA", "OLD"])
+    monkeypatch.setattr(main, "fetch_stock_snapshot", lambda: main.StockSnapshot([
+        {"symbol": "HELD", "quantity": 1},
+        {"symbol": "TSLA", "quantity": 3},
+        {"symbol": "OLD", "quantity": 1},
+    ], {}))
     monkeypatch.setattr(main, "_load_previous_tracked_items", lambda *_args: [])
     monkeypatch.setattr(main, "is_in_cooldown", lambda *_args: False)
 
@@ -84,7 +88,7 @@ def daily_run(monkeypatch, tmp_path):
         }
     }
     monkeypatch.setattr(
-        main, "_prepare_sell_decisions_and_quantities", MagicMock(return_value=(decisions, sells, 240.0, []))
+        main, "_prepare_sell_decisions_and_quantities", MagicMock(return_value=(decisions, sells, 240.0))
     )
     shares = {"MOMO": {"shares_to_buy": 5, "investment_amount": 500.0, "current_price": 100.0}}
     sizing = MagicMock(
@@ -213,7 +217,7 @@ def test_empty_trade_day_still_collects_equity(daily_run, monkeypatch, tmp_path)
     daily_run["prepare"].return_value = (finder, [], [], entries, stages)
     daily_run["sizing"].side_effect = None
     daily_run["sizing"].return_value = ([], {}, {}, {})
-    monkeypatch.setattr(main, "_prepare_sell_decisions_and_quantities", lambda *_args: ({}, {}, 0.0, []))
+    monkeypatch.setattr(main, "_prepare_sell_decisions_and_quantities", lambda *_args: ({}, {}, 0.0))
     fetch = MagicMock(return_value=EQUITY)
     monkeypatch.setattr(equity_runner, "fetch_overseas_portfolio_equity", fetch)
     main.main()

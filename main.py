@@ -57,7 +57,14 @@ from logging_setup import setup_logging
 from performance_report_runner import run_performance_report_safely
 from sell_signals import SellDecision, SellReason, evaluate_sell_decisions, select_current_price
 from stock_analysis import UsaStockFinder
-from stock_operations import APIError, fetch_account_balance, fetch_holdings_detail, fetch_us_stock_holdings
+from stock_operations import (
+    APIError,
+    StockSnapshot,
+    fetch_account_balance,
+    fetch_holdings_detail,
+    fetch_stock_snapshot,
+    normalize_holding_symbol,
+)
 from stop_loss_cooldown import is_in_cooldown
 from telegram_utils import build_daily_report_message, build_performance_summary_message, send_telegram_message
 from trend_expansion.live_watch import combine_watch
@@ -526,7 +533,7 @@ def _format_sell_entry(
     sell_quantities: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Format a single sell entry while preserving existing message wording."""
-    if sell_quantities and symbol in sell_quantities:
+    if sell_quantities and sell_quantities.get(symbol, {}).get("shares_to_sell", 0) > 0:
         info = sell_quantities[symbol]
         shares = info.get("shares_to_sell", 0)
         price = info.get("current_price", 0)
@@ -546,7 +553,7 @@ def _format_sell_entry(
 
         return msg
 
-    return f"  {label}: {symbol}"
+    return f"  {label}: {symbol} (주문 가능 수량 미확인)"
 
 
 def _append_sell_reason_section(
@@ -797,6 +804,21 @@ def _confirmed_buy_budget(account_balance: dict[str, float]) -> float:
     return cash * (1 - reserve)
 
 
+def _owned_quantities(holdings: list[dict[str, Any]]) -> dict[str, float]:
+    """Validate sizing inputs and compare ownership on normalized symbols."""
+    quantities = {}
+    for holding in holdings:
+        symbol = normalize_holding_symbol(holding.get("symbol"))
+        quantity = holding.get("quantity")
+        if (
+            not symbol or symbol in quantities or isinstance(quantity, bool) or not isinstance(quantity, (int, float))
+            or not math.isfinite(quantity) or quantity < 0
+        ):
+            raise APIError("Ambiguous ownership in buy sizing inputs")
+        quantities[symbol] = quantity
+    return {symbol: quantity for symbol, quantity in quantities.items() if quantity > 0}
+
+
 def calculate_share_quantities(
     investment_map: dict[str, float],
     finder: UsaStockFinder,
@@ -811,26 +833,28 @@ def calculate_share_quantities(
     """
     if not investment_map:
         return None
-    if current_holdings is None:
-        current_holdings = fetch_holdings_detail()
-    if current_holdings is None:
-        logger.warning("Buy sizing skipped: holdings unavailable")
+    try:
+        if cash_budget is None:
+            snapshot = fetch_stock_snapshot()
+            held = _owned_quantities(snapshot.holdings)
+            if current_holdings is not None and _owned_quantities(current_holdings) != held:
+                raise APIError("Supplied holdings disagree with the buying-power snapshot")
+            cash_budget = _confirmed_buy_budget(fetch_account_balance(snapshot))
+        else:
+            if current_holdings is None:
+                current_holdings = fetch_holdings_detail()
+            held = _owned_quantities(current_holdings)
+    except APIError as exc:
+        logger.info("Buy sizing skipped: %s", exc)
         return None
-    if cash_budget is None:
-        try:
-            cash_budget = _confirmed_buy_budget(fetch_account_balance() or {})
-        except APIError as exc:
-            logger.error("Failed to fetch buy budget: %s", exc)
-            return None
     if not math.isfinite(cash_budget) or cash_budget <= 0:
         logger.info("Buy sizing skipped: no confirmed cash budget")
         return None
 
-    held = {h.get("symbol") for h in current_holdings if h.get("quantity", 0) > 0}
     remaining = cash_budget
     result: dict[str, dict[str, Any]] = {}
     for symbol, amount in investment_map.items():
-        if symbol in held:
+        if normalize_holding_symbol(symbol) in held:
             logger.info("BUY_SKIP %s: existing holding; no automatic top-up", symbol)
             continue
         price = finder.current_price.get(symbol, 0.0)
@@ -919,9 +943,19 @@ def calculate_sell_quantities(
             continue
 
         current_quantity = holding.get("quantity", 0.0)
-        if current_quantity <= 0:
-            logger.debug("%s has no shares to sell", symbol)
+        orderable = holding.get("orderable_quantity")
+        if orderable is None or not math.isfinite(orderable) or orderable <= 0:
+            logger.info("SELL_SKIP %s: verified orderable quantity unavailable or zero", symbol)
             continue
+        if not math.isfinite(current_quantity) or current_quantity <= 0:
+            logger.info("SELL_SKIP %s: no verified open position", symbol)
+            continue
+        shares_to_sell = int(min(current_quantity, orderable))
+        if shares_to_sell <= 0:
+            logger.info("SELL_SKIP %s: no orderable whole shares", symbol)
+            continue
+        if shares_to_sell < current_quantity:
+            logger.info("SELL_CAP %s: %d orderable whole shares of %s held", symbol, shares_to_sell, current_quantity)
 
         # 가격 검증: holdings의 current_price와 finder.current_price 비교
         holding_current_price = holding.get("current_price", 0.0)
@@ -974,17 +1008,15 @@ def calculate_sell_quantities(
                     abs(calculated_loss_pct - profit_loss_rate),
                 )
 
-        # Sell all shares
-        shares_to_sell = int(current_quantity)
         sell_amount = shares_to_sell * current_price
 
         result[symbol] = {
-            "current_quantity": int(current_quantity),
+            "current_quantity": current_quantity,
             "current_price": round(current_price, 2),
             "shares_to_sell": shares_to_sell,
             "sell_amount": round(sell_amount, 2),
             "avg_price": avg_price,
-            "profit_loss": holding.get("profit_loss", 0.0),
+            "profit_loss": holding.get("profit_loss", 0.0) * (shares_to_sell / current_quantity),
             "profit_loss_rate": profit_loss_rate,
         }
 
@@ -1444,16 +1476,14 @@ def _sum_expected_sell_proceeds(sell_quantities: dict[str, dict[str, Any]] | Non
 
 
 def _prepare_sell_decisions_and_quantities(
-    finder: UsaStockFinder, buy_items: list[str], not_sell_items: list[str], entry_symbol_set: set[str]
-) -> tuple[
-    dict[str, SellDecision],
-    dict[str, dict[str, Any]] | None,
-    float,
-    list[dict[str, Any]] | None,
-]:
+    finder: UsaStockFinder,
+    buy_items: list[str],
+    not_sell_items: list[str],
+    entry_symbol_set: set[str],
+    current_holdings_detail: list[dict[str, Any]],
+) -> tuple[dict[str, SellDecision], dict[str, dict[str, Any]] | None, float]:
     """Evaluate sell decisions and calculate sell quantities/cash."""
     sell_decisions: dict[str, SellDecision] = {}
-    current_holdings_detail = fetch_holdings_detail()
     if current_holdings_detail:
         _log_holdings_details_for_sell_evaluation(current_holdings_detail, finder)
         sell_decisions = _evaluate_and_log_sell_decisions(
@@ -1466,7 +1496,7 @@ def _prepare_sell_decisions_and_quantities(
 
     sell_quantities = _derive_sell_quantities(sell_decisions, finder, current_holdings_detail)
     additional_cash_from_sell = _sum_expected_sell_proceeds(sell_quantities)
-    return sell_decisions, sell_quantities, additional_cash_from_sell, current_holdings_detail
+    return sell_decisions, sell_quantities, additional_cash_from_sell
 
 
 def _prepare_buy_sizing_inputs(
@@ -1474,6 +1504,8 @@ def _prepare_buy_sizing_inputs(
     finder: UsaStockFinder,
     additional_cash_from_sell: float,
     current_holdings_detail: list[dict[str, Any]] | None = None,
+    *,
+    snapshot: StockSnapshot | None = None,
 ) -> tuple[dict[str, float] | None, dict[str, dict[str, Any]] | None, dict[str, float] | None]:
     """Prepare investment map and share quantities for buy candidates."""
     investment_map = None
@@ -1484,7 +1516,13 @@ def _prepare_buy_sizing_inputs(
     del additional_cash_from_sell
     if buy_items:
         try:
-            account_balance = fetch_account_balance()
+            if snapshot is None and current_holdings_detail is None:
+                snapshot = fetch_stock_snapshot()
+            if snapshot is not None:
+                current_holdings_detail = snapshot.holdings
+                account_balance = fetch_account_balance(snapshot)
+            else:
+                account_balance = fetch_account_balance()
         except APIError as exc:
             logger.error("Failed to fetch account balance for buy sizing: %s", exc)
         if account_balance is not None:
@@ -1507,6 +1545,8 @@ def _prepare_buy_side_orchestration(
     finder: UsaStockFinder,
     additional_cash_from_sell: float,
     current_holdings_detail: list[dict[str, Any]] | None = None,
+    *,
+    snapshot: StockSnapshot | None = None,
 ) -> tuple[list[str], dict[str, float] | None, dict[str, dict[str, Any]] | None, dict[str, float] | None]:
     """Apply buy-side sizing steps for already-filtered buy candidates."""
     investment_map, share_quantities, account_balance = _prepare_buy_sizing_inputs(
@@ -1514,6 +1554,7 @@ def _prepare_buy_side_orchestration(
         finder,
         additional_cash_from_sell,
         current_holdings_detail=current_holdings_detail,
+        snapshot=snapshot,
     )
     return buy_items, investment_map, share_quantities, account_balance
 
@@ -1596,14 +1637,13 @@ def main() -> None:
     run_id, run_date = generate_run_metadata()
 
     try:
-        us_stock_holdings = fetch_us_stock_holdings()
-        if not us_stock_holdings:
-            logger.warning("No stock holdings found in account")
-            us_stock_holdings = []
+        snapshot = fetch_stock_snapshot()
     except APIError as e:
-        logger.error("Failed to fetch holdings due to API error: %s", str(e))
+        logger.info("Trade run skipped: incomplete or ambiguous broker holdings: %s", e)
         return
 
+    current_holdings_detail = snapshot.holdings
+    us_stock_holdings = [holding["symbol"] for holding in current_holdings_detail]
     finder_and_candidates = _prepare_finder_and_candidates(us_stock_holdings)
     if not finder_and_candidates:
         return
@@ -1635,22 +1675,18 @@ def main() -> None:
     if special_excluded_symbols:
         funnel_stage_counts["special_situation_excluded_symbol_list"] = ", ".join(special_excluded_symbols)
 
-    (
-        sell_decisions,
-        sell_quantities,
-        additional_cash_from_sell,
-        current_holdings_detail,
-    ) = _prepare_sell_decisions_and_quantities(
+    sell_decisions, sell_quantities, additional_cash_from_sell = _prepare_sell_decisions_and_quantities(
         finder,
         buy_items,
         not_sell_items,
         entry_symbol_set,
+        current_holdings_detail,
     )
     buy_items, _investment_map, share_quantities, account_balance = _prepare_buy_side_orchestration(
         buy_items,
         finder,
         additional_cash_from_sell,
-        current_holdings_detail=current_holdings_detail,
+        snapshot=snapshot,
     )
     funnel_stage_counts["final_buy_candidates"] = len(buy_items)
     funnel_stage_counts["affordable_new_entries"] = sum(
@@ -1668,10 +1704,7 @@ def main() -> None:
     if buy_candidate_records:
         logger.info("Final buy candidates with source pools: %s", buy_candidate_records)
 
-    actionable_buy_items = buy_items
-    if any(source == "trend_expansion" for source in getattr(finder, "source_pool_by_symbol", {}).values()):
-        actionable_buy_items = [symbol for symbol in buy_items
-                                if (share_quantities or {}).get(symbol, {}).get("shares_to_buy", 0) > 0]
+    actionable_buy_items = list(share_quantities or {})
     telegram_message = generate_telegram_message(
         us_stock_holdings,
         actionable_buy_items,
@@ -1708,7 +1741,7 @@ def main() -> None:
 
     if account_balance is None:
         try:
-            account_balance = fetch_account_balance()
+            account_balance = fetch_account_balance(snapshot)
         except APIError as exc:
             logger.warning("Account balance snapshot skipped due to API error: %s", str(exc))
             account_balance = None
@@ -1723,7 +1756,11 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         logger.warning("Failed to append account snapshots CSV: %s", str(exc))
 
-    final_items = update_final_items(us_stock_holdings, buy_items, not_sell_items, sell_decisions)
+    full_exit_decisions = {
+        symbol: decision for symbol, decision in sell_decisions.items()
+        if 0 < decision.quantity <= (sell_quantities or {}).get(symbol, {}).get("shares_to_sell", 0)
+    }
+    final_items = update_final_items(us_stock_holdings, actionable_buy_items, not_sell_items, full_exit_decisions)
     daily_message = build_daily_report_message(
         report_date=str(date.today()),
         final_buy_candidates=funnel_stage_counts["final_buy_candidates"],

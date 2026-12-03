@@ -122,19 +122,17 @@ class TestStockAnalysisWorkflow(unittest.TestCase):
         self.assertIsInstance(final_items, list)
         self.assertTrue(all(isinstance(item, str) for item in final_items))
 
-    @patch("stock_operations.mojito.KoreaInvestment")
-    def test_stock_operations_integration(self, mock_korea_investment):
+    @patch("stock_operations._fetch_present_balance")
+    def test_stock_operations_integration(self, mock_fetch_balance):
         """Test stock operations integration with main workflow"""
         # Mock KoreaInvestment API
-        mock_api = MagicMock()
-        mock_api.fetch_present_balance.return_value = {
+        mock_fetch_balance.return_value = {
             "rt_cd": "0",  # Success response code
             "output1": [
-                {"pdno": "AAPL-US", "quantity": 100, "avg_price": 150.0},
-                {"pdno": "MSFT-US", "quantity": 50, "avg_price": 300.0},
+                {"pdno": "AAPL-US", "ccld_qty_smtl1": 100, "avg_price": 150.0},
+                {"pdno": "MSFT-US", "ccld_qty_smtl1": 50, "avg_price": 300.0},
             ],
         }
-        mock_korea_investment.return_value = mock_api
 
         # Mock environment variables
         with patch.dict(
@@ -145,8 +143,8 @@ class TestStockAnalysisWorkflow(unittest.TestCase):
             holdings = fetch_us_stock_holdings()
 
         # Verify holdings structure
-        self.assertIn("AAPL-US", holdings)
-        self.assertIn("MSFT-US", holdings)
+        self.assertIn("AAPL", holdings)
+        self.assertIn("MSFT", holdings)
         self.assertEqual(len(holdings), 2)
 
     def test_file_operations_integration(self):

@@ -10,7 +10,7 @@ test_improvements.py
 """
 
 import os
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -75,52 +75,21 @@ class TestDataInsufficientExclusion:
 class TestAccountBalanceSummation:
     """계좌 잔액 합산 테스트"""
 
-    @patch("stock_operations._get_broker")
-    def test_fetch_account_balance_summation(self, mock_get_broker):
-        """두 거래소의 잔액이 정확히 합산되는지 테스트"""
-        # NASDAQ 거래소 모킹
-        nasdaq_broker = Mock()
-        nasdaq_balance = {
+    @patch("stock_operations._fetch_present_balance")
+    def test_fetch_account_balance_summation(self, mock_fetch_balance):
+        """Distinct cash records add together in USD, with verified buying power."""
+        mock_fetch_balance.return_value = {
             "rt_cd": "0",
+            "output1": [],
             "output2": [
-                {
-                    "dnca_tot_amt": "1000.0",
-                    "tot_evlu_amt": "5000.0",
-                    "nxdy_excc_amt": "1000.0",
-                }
+                {"dnca_tot_amt": "1000", "tot_evlu_amt": "5000", "ord_psbl_cash": "500"},
+                {"dnca_tot_amt": "2000", "tot_evlu_amt": "6000", "ord_psbl_cash": "1000"},
             ],
         }
-        nasdaq_broker.fetch_present_balance.return_value = nasdaq_balance
-
-        # NYSE 거래소 모킹
-        nyse_broker = Mock()
-        nyse_balance = {
-            "rt_cd": "0",
-            "output2": [
-                {
-                    "dnca_tot_amt": "2000.0",
-                    "tot_evlu_amt": "6000.0",
-                    "nxdy_excc_amt": "2000.0",
-                }
-            ],
-        }
-        nyse_broker.fetch_present_balance.return_value = nyse_balance
-
-        # 거래소별로 다른 브로커 반환
-        def broker_side_effect(exchange):
-            if exchange == "나스닥":
-                return nasdaq_broker
-            return nyse_broker
-
-        mock_get_broker.side_effect = broker_side_effect
-
         result = fetch_account_balance()
-
-        # Distinct account-level cash records are summed, but KRW/legacy total fields are not used as USD equity.
-        assert result is not None
-        assert result["available_cash"] == 3000.0  # 1000 + 2000
-        assert result["total_balance"] == 3000.0  # USD cash + no holdings
-        assert result["buyable_cash"] == 3000.0  # 1000 + 2000
+        assert result["available_cash"] == 3000.0
+        assert result["total_balance"] == 3000.0
+        assert result["buyable_cash"] == 1500.0
 
 
 class TestEnvironmentVariableValidation:
@@ -201,17 +170,11 @@ class TestBuyQuantityCalculation:
 class TestAPIRetryFailure:
     """API 재시도 실패 시 에러 처리 테스트"""
 
-    @patch("stock_operations._get_broker")
-    def test_fetch_account_balance_raises_on_failure(self, mock_get_broker):
-        """모든 재시도 실패 시 APIError 발생"""
-        broker = Mock()
-        broker.fetch_present_balance.return_value = {"rt_cd": "1", "msg1": "API Error"}
-        mock_get_broker.return_value = broker
-
-        with pytest.raises(APIError) as exc_info:
+    @patch("stock_operations._fetch_present_balance", side_effect=APIError("Failed to fetch KIS present balance"))
+    def test_fetch_account_balance_raises_on_failure(self, _mock_fetch_balance):
+        """The account balance propagates a failed balance request."""
+        with pytest.raises(APIError, match="Failed to fetch KIS present balance"):
             fetch_account_balance()
-
-        assert "Failed to fetch account balance" in str(exc_info.value)
 
 
 class TestMinMaxInvestment:
