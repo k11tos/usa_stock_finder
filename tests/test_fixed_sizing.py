@@ -96,10 +96,10 @@ def test_legacy_distribution_settings_cannot_override_fixed_target():
 def test_broker_zero_buying_power_is_not_replaced_with_cash():
     import stock_operations
 
-    broker = SimpleNamespace(fetch_present_balance=lambda: {
-        "rt_cd": "0", "output2": [{"crcy_cd": "USD", "dnca_tot_amt": "1000", "ord_psbl_cash": "0"}]
-    })
-    with patch.object(stock_operations, "_get_broker", return_value=broker):
+    balance_payload = {
+        "rt_cd": "0", "output1": [], "output2": [{"crcy_cd": "USD", "dnca_tot_amt": "1000", "ord_psbl_cash": "0"}],
+    }
+    with patch.object(stock_operations, "_fetch_present_balance", return_value=balance_payload):
         balance = stock_operations.fetch_account_balance()
     assert balance["available_cash"] == 1000
     assert balance["buyable_cash"] == 0

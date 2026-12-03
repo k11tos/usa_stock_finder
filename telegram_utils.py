@@ -97,7 +97,9 @@ def build_daily_report_message(
     return "\n\n".join(sections)
 
 
-async def send_telegram_message(bot_token: str, chat_id: str, message: str) -> None:
+async def send_telegram_message(
+    bot_token: str, chat_id: str, message: str, *, raise_on_network_error: bool = False
+) -> None:
     """
     Asynchronously sends a message to a specified Telegram chat using a bot token.
 
@@ -105,13 +107,14 @@ async def send_telegram_message(bot_token: str, chat_id: str, message: str) -> N
         bot_token (str): The authentication token for the Telegram bot
         chat_id (str): The ID of the chat where the message will be sent
         message (str): The text message to be sent
+        raise_on_network_error (bool): Let the caller handle a network failure.
 
     Raises:
-        telegram.error.NetworkError: If there's a network-related issue while sending the message
+        telegram.error.NetworkError: On a network failure when raise_on_network_error is true
 
     Note:
         - This is an async function and should be called with await
-        - Network errors are caught and logged, but not propagated
+        - Network errors are printed and suppressed by default
     """
     bot = telegram.Bot(bot_token)
     try:
@@ -132,4 +135,6 @@ async def send_telegram_message(bot_token: str, chat_id: str, message: str) -> N
             remaining = remaining[split_at:]
         await bot.sendMessage(chat_id=chat_id, text=remaining)
     except telegram.error.NetworkError:
+        if raise_on_network_error:
+            raise
         print("Network error occurred while sending the message.")

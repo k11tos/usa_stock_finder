@@ -82,6 +82,31 @@ def evaluate_holding_trend_exit(
     return should_exit_trend, stale_holding
 
 
+def _remove_trailing_exit_states(
+    trailing_state: dict[str, dict[str, Any]], decisions: dict[str, SellDecision]
+) -> bool:
+    changed = False
+    for symbol, decision in decisions.items():
+        if decision.reason != SellReason.NONE and decision.quantity > 0 and symbol in trailing_state:
+            del trailing_state[symbol]
+            changed = True
+            logger.info(
+                "%s: 매도로 인한 트레일링 상태 초기화 완료 (reason=%s, quantity=%.2f)",
+                symbol,
+                decision.reason.value,
+                decision.quantity,
+            )
+    return changed
+
+
+def clear_trailing_state_for_full_exits(decisions: dict[str, SellDecision]) -> None:
+    """Reset trailing state for positions whose entire exit was sized."""
+    if decisions:
+        trailing_state = load_trailing_state()
+        if _remove_trailing_exit_states(trailing_state, decisions):
+            save_trailing_state(trailing_state)
+
+
 def evaluate_sell_decisions(
     finder: UsaStockFinder,
     holdings: List[dict[str, Any]],
@@ -89,6 +114,8 @@ def evaluate_sell_decisions(
     selected_not_sell: List[str],
     avsl_signals: Dict[str, bool],
     holding_trend_exit_signals: Dict[str, bool] | None = None,
+    *,
+    reset_trailing_on_exit: bool = True,
 ) -> Dict[str, SellDecision]:
     """
     Evaluate sell decisions for all holdings using sell signal priority rules.
@@ -111,6 +138,8 @@ def evaluate_sell_decisions(
         avsl_signals (Dict[str, bool]): Dictionary of AVSL sell signals {symbol: bool}
         holding_trend_exit_signals (Dict[str, bool] | None): Explicit trend-exit
             signals for holdings {symbol: bool}
+        reset_trailing_on_exit (bool): Clear trailing state on a sell decision.
+            Live callers defer cleanup until sell sizing confirms a full exit.
 
     Returns:
         Dict[str, SellDecision]: Dictionary mapping stock symbols to sell decisions
@@ -509,19 +538,8 @@ def evaluate_sell_decisions(
         )
         decisions[symbol] = SellDecision(symbol, SellReason.NONE, 0.0)
 
-    # 매도 결정된 종목의 트레일링 상태 초기화 (재매수 시 새로운 최고가부터 시작)
-    for symbol, decision in decisions.items():
-        if decision.reason != SellReason.NONE and decision.quantity > 0:
-            # 매도 결정된 종목의 트레일링 상태 삭제
-            if symbol in trailing_state:
-                del trailing_state[symbol]
-                trailing_state_modified = True
-                logger.info(
-                    "%s: 매도로 인한 트레일링 상태 초기화 완료 (reason=%s, quantity=%.2f)",
-                    symbol,
-                    decision.reason.value,
-                    decision.quantity,
-                )
+    if reset_trailing_on_exit and _remove_trailing_exit_states(trailing_state, decisions):
+        trailing_state_modified = True
 
     # 트레일링 스탑 상태 저장 (수정된 경우에만)
     if trailing_state_modified:

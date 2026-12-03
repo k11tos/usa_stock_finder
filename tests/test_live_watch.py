@@ -139,7 +139,8 @@ def test_real_daily_main_with_expansion_and_rollback(admitted, monkeypatch, enab
     monkeypatch.setattr(main, 'combine_watch', lambda symbols: combine_watch(
         symbols, core_csv=args['core_csv'], today=date.fromisoformat(DAY)))
     monkeypatch.setattr(main, '_load_and_validate_runtime_prerequisites', lambda: True)
-    monkeypatch.setattr(main, 'fetch_us_stock_holdings', lambda: ['OLD'])
+    monkeypatch.setattr(main, 'fetch_stock_snapshot', lambda: main.StockSnapshot(
+        [{'symbol': 'OLD', 'quantity': 1}], {}))
     monkeypatch.setattr(main, 'read_csv_first_column', lambda _: ['CORE'])
     monkeypatch.setattr(main, '_load_previous_tracked_items', lambda _: ['FBRT'])
     metadata = {'exchange': 'NYSE', 'quoteType': 'EQUITY', 'regularMarketPrice': 30, 'volume': 100000}
@@ -160,8 +161,8 @@ def test_real_daily_main_with_expansion_and_rollback(admitted, monkeypatch, enab
     monkeypatch.setattr(main, 'is_in_cooldown', lambda symbol, *_: mode == 'cooldown' and symbol == 'FBRT')
     # Real sell engine's holding persistence and priority have separate full-suite regressions.
     monkeypatch.setattr(main, '_prepare_sell_decisions_and_quantities', lambda *a: (
-        {'OLD': SellDecision('OLD', SellReason.NONE, 0)}, None, 0, []))
-    monkeypatch.setattr(main, 'fetch_account_balance', lambda: {
+        {'OLD': SellDecision('OLD', SellReason.NONE, 0)}, None, 0))
+    monkeypatch.setattr(main, 'fetch_account_balance', lambda _snapshot: {
         'available_cash': 1000, 'buyable_cash': 1000, 'total_balance': 1000})
     allocations = main.calculate_investment_per_stock
     sizing_inputs = []

@@ -244,7 +244,7 @@ def build_sell_signal_rows(
     rows: list[dict[str, Any]] = []
     for symbol, info in sell_quantities.items():
         quantity = int(info.get("shares_to_sell", 0) or 0)
-        before_qty = int(info.get("current_quantity", 0) or 0)
+        before_qty = info.get("current_quantity", 0) or 0
         price = float(info.get("current_price", 0.0) or 0.0)
         amount = float(info.get("sell_amount", quantity * price) or 0.0)
         rows.append(
