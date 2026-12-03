@@ -5,7 +5,9 @@ from dataclasses import asdict, replace
 from decimal import Context, Decimal, localcontext
 
 from backtests.metrics import calculate_max_drawdown
-from backtests.quantus_baseline_portfolio import PassiveLedger, PassivePolicy, has_asof_listing
+from backtests.quantus_baseline_portfolio import (
+    PassiveLedger, PassivePolicy, delisting_recovery_dates, has_asof_listing, recovery_known,
+)
 from backtests.quantus_daily import DailyLedger, ONE, ZERO, run_daily_ledger
 from backtests.quantus_daily_inputs import active_snapshot
 from backtests.quantus_daily_rules import observed_close, strategy_config
@@ -38,32 +40,52 @@ def configuration(options) -> dict:
     }
 
 
-def _coverage(market, sessions, snapshots) -> dict:
-    """Check every evidenced current member and benchmark without resampling."""
+def _coverage(market, sessions, snapshots, recoveries) -> dict:
+    """Require bars through listing life and evidence of recoveries after termination."""
     gaps = Counter()
-    incomplete = 0
-    for session in sessions:
+    benchmarks = set(BENCHMARKS.values())
+    reported_delisted = set()
+    incomplete = verified_delisting_observations = 0
+    for session in market.sessions:
+        if session.day > market.end:
+            break
+        reported_delisted.update(market.delistings.get(session.day, ()))
+        reported_delisted.update(action.symbol for action in market.actions.get(session.day, ())
+                                 if action.kind == "delist")
+        if session.day < market.start:
+            continue
         daily = Counter()
         opening = active_snapshot(snapshots, session.opening)
         closing = active_snapshot(snapshots, session.signal)
         if not opening or not closing:
             daily["unverified_snapshot_session"] += 1
-        universe = set(BENCHMARKS.values())
+        universe = benchmarks.copy()
         for snapshot in (opening, closing):
             if snapshot:
                 universe.update(snapshot.symbols)
         for symbol in universe:
             observation = market.bars.get((session.day, symbol))
+            if symbol in reported_delisted:
+                if recovery_known(recoveries, symbol, session.day):
+                    verified_delisting_observations += 1
+                else:
+                    daily["delisting_recovery_unknown"] += 1
+                if observation and (observation.status in ("active", "halted") or observation.ohlcv is not None):
+                    daily["conflicting_post_delisting_observation"] += 1
+                if symbol in benchmarks:
+                    daily["benchmark_delisting_unsupported"] += 1
+                continue
             if not observation or observation.status == "unknown":
                 daily["missing_or_unknown_open_status"] += 1
             if observed_close(market, session, symbol) is None:
                 daily["missing_asof_close"] += 1
-        for symbol in BENCHMARKS.values():
+        for symbol in benchmarks - reported_delisted:
             if not has_asof_listing(market, symbol, session.opening, "ETF"):
                 daily["missing_asof_benchmark_listing"] += 1
         gaps.update(daily)
         incomplete += bool(daily)
     return {"market_attestation_gaps": list(market.evidence_gaps), "observed_gaps": dict(sorted(gaps.items())),
+            "verified_delisting_symbol_sessions": verified_delisting_observations,
             "sessions_with_observed_gaps": incomplete, "requested_sessions": len(sessions)}
 
 
@@ -163,13 +185,14 @@ def run_baselines(market, snapshots, options, *, reviewed: bool = False) -> dict
     """Run fixed-window comparisons and require coverage across every arm."""
     with localcontext(Context(prec=40)):
         sessions = tuple(session for session in market.sessions if market.start <= session.day <= market.end)
-        coverage = _coverage(market, sessions, snapshots)
+        recoveries = delisting_recovery_dates(market)
+        coverage = _coverage(market, sessions, snapshots, recoveries)
         ledgers = {"Q1": run_daily_ledger(DailyLedger(market, snapshots, options))}
         fractional = replace(options, reserve_ratio=ZERO)
         for name, policy in PORTFOLIOS.items():
             if policy:
                 execution = options if policy.whole_shares else fractional
-                ledgers[name] = run_daily_ledger(PassiveLedger(market, snapshots, execution, policy))
+                ledgers[name] = run_daily_ledger(PassiveLedger(market, snapshots, execution, policy, recoveries))
         coverage["arm_gaps"] = {
             name: sorted({gap for row in ledger.days for gap in row["coverage_gaps"]})
             for name, ledger in ledgers.items()

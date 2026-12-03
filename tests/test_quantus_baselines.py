@@ -30,9 +30,10 @@ def _experiment(tmp_path, prices, *, members=(("SYNZ",),), boundary=None, other_
     return manifest, path, market
 
 
-def _run(manifest, path, initial="100", *, reserve="0", reviewed=False):
+def _run(manifest, path, initial="100", *, reserve="0", fee="0", reviewed=False):
     snapshots, _ = load_snapshots(manifest)
-    return run_baselines(load_market(path), snapshots, DailyOptions(D(initial), D(reserve)), reviewed=reviewed)
+    options = DailyOptions(D(initial), D(reserve), D(fee))
+    return run_baselines(load_market(path), snapshots, options, reviewed=reviewed)
 
 
 def _fill_rows(arm):
@@ -73,6 +74,40 @@ def test_verified_rotation_and_unsettled_proceeds(tmp_path):
     assert [row[0] for row in _fill_rows(delayed)[2:]] == [
         boundary + timedelta(days=1), boundary + timedelta(days=1), boundary + timedelta(days=2)
     ]
+
+
+@pytest.mark.parametrize("retry_price", [1, 10])
+def test_unfundable_rebalance_sale_defers_entire_rotation(tmp_path, retry_price):
+    boundary = START + timedelta(days=1)
+    retry = boundary + timedelta(days=1)
+    retry_quotes = {"SYNZ": (retry_price, retry_price)}
+    prices = [{}, {"SYNZ": (1, 1)}, retry_quotes, retry_quotes]
+    manifest, path, _ = _experiment(
+        tmp_path, prices, members=(("SYNZ", "SYNA"), ("SYNQ",)), boundary=boundary,
+    )
+    result = _run(manifest, path, initial="200", fee="5")
+    assert result["status"] == "INCONCLUSIVE"
+    assert result["comparable_window"] is None
+    for name in ("Q0_fractional", "Q0_whole"):
+        arm = result["arms"][name]
+        assert "rebalance_sale_fee_exceeds_proceeds" in result["coverage"]["arm_gaps"][name]
+        assert arm["summary"]["total_return"] is None
+        assert arm["summary"]["benchmark_excess"]
+        assert all(value is None for value in arm["summary"]["benchmark_excess"].values())
+        assert not any(row[0] == boundary for row in _fill_rows(arm))
+        assert set(arm["daily"][1]["positions"]) == {"SYNZ", "SYNA"}
+        assert arm["daily"][1]["settled_cash"] == arm["daily"][0]["settled_cash"]
+        assert arm["daily"][1]["fees_total"] == arm["daily"][0]["fees_total"]
+        assert [event["date"] for event in arm["journal"] if event["event"] == "rebalance"] == (
+            [START, retry] if retry_price == 10 else [START]
+        )
+        assert all(row["identity_residual"] == 0 for row in arm["daily"])
+    whole_fills = _fill_rows(result["arms"]["Q0_whole"])
+    if retry_price == 10:
+        assert whole_fills[2:4] == [(retry, "SYNA", "sell", 3), (retry, "SYNZ", "sell", 3)]
+        assert whole_fills[4][:3] == (retry + timedelta(days=1), "SYNQ", "buy")
+    else:
+        assert len(whole_fills) == 2
 
 
 def test_rebalance_trims_only_the_overweight_slice(tmp_path):
@@ -147,8 +182,123 @@ def test_common_coverage_never_drops_failed_constituent(tmp_path, gap):
     assert all(arm["summary"]["total_return"] is None for arm in report["arms"].values())
     assert all([row["date"] for row in report["arms"][name]["daily"]] == [START, START + timedelta(days=1)]
                for name in PORTFOLIOS)
+    if gap == "missing_bar":
+        assert report["coverage"]["observed_gaps"] == {
+            "missing_asof_close": 1, "missing_or_unknown_open_status": 1,
+        }
     if gap in ("missing_bar", "halt", "delisted"):
         assert not any(row[0] == START for row in _fill_rows(report["arms"]["Q0_whole"]))
+
+
+def _terminate(spec, symbol, effective, *, recovery=None, pay=None, opening_status=True):
+    """Supply the terminal open observation or the corporate action alone."""
+    spec["bars"] = [row for row in spec["bars"] if row["symbol"] != symbol or row["date"] < str(effective)]
+    if opening_status:
+        spec["bars"].append({"date": str(effective), "symbol": symbol, "open_status": "delisted"})
+    spec["actions"] = [{"symbol": symbol, "kind": "delist", "value": recovery,
+                        "effective_date": str(effective), "available_at": stamp(effective, "09:00"),
+                        "pay_date": str(pay) if pay is not None else None}]
+
+
+@pytest.mark.parametrize("recovery, opening_status", [(10, False), (0, True)])
+def test_verified_delisting_keeps_entitlement_and_full_snapshot_denominator(tmp_path, recovery, opening_status):
+    effective = START + timedelta(days=2)
+    pay = effective + timedelta(days=1)
+    manifest, path, spec = _experiment(
+        tmp_path, [{}, {}, {}, {}], members=(("SYNZ",), ("SYNZ", "SYNA")), boundary=effective,
+    )
+    _terminate(spec, "SYNZ", effective, recovery=recovery, pay=pay, opening_status=opening_status)
+    save_market(path, spec)
+
+    report = _run(manifest, path, initial="200")
+    assert report["status"] == "SYNTHETIC_VERIFICATION"
+    assert not report["coverage"]["observed_gaps"]
+    assert report["coverage"]["verified_delisting_symbol_sessions"] == 2
+    for name in ("Q0_fractional", "Q0_whole", "Q1"):
+        arm = report["arms"][name]
+        entitlement = recovery * (4 if name == "Q1" else 8)
+        terminal = arm["daily"][2]
+        assert "SYNZ" not in terminal["positions"]
+        assert terminal["pending_cash"] == entitlement
+        assert terminal["equity"] == (100 if name == "Q1" else 0) + entitlement
+        assert arm["daily"][3]["pending_cash"] == 0
+        assert all(row["identity_residual"] == 0 for row in arm["daily"])
+        assert any(event["event"] == "delisting_entitlement" and event["amount"] == entitlement
+                   for event in arm["journal"])
+        assert arm["summary"]["realized_disposals"] == 1
+    for name in ("Q0_fractional", "Q0_whole"):
+        arm = report["arms"][name]
+        assert any(event.get("reason") == "verified_delisted_member_cash_slot" and event["symbol"] == "SYNZ"
+                   for event in arm["journal"])
+        expected_shares = D("1.60") if name == "Q0_fractional" else D(1)
+        assert _fill_rows(arm)[1:] == ([(pay, "SYNA", "buy", expected_shares)] if recovery else [])
+        assert arm["summary"]["total_return"] == D(8 * recovery) / 200 - 1
+
+
+def test_unknown_delisting_recovery_is_distinct_from_missing_market_bars(tmp_path):
+    effective = START + timedelta(days=2)
+    manifest, path, spec = _experiment(tmp_path, [{}, {}, {}, {}])
+    _terminate(spec, "SYNZ", effective)
+    save_market(path, spec)
+
+    report = _run(manifest, path)
+    assert report["status"] == "INCONCLUSIVE"
+    assert report["coverage"]["observed_gaps"] == {"delisting_recovery_unknown": 2}
+    assert report["coverage"]["verified_delisting_symbol_sessions"] == 0
+    for name in ("Q0_fractional", "Q0_whole", "Q1"):
+        arm = report["arms"][name]
+        assert arm["daily"][2]["equity"] is None
+        assert "SYNZ" in arm["daily"][2]["positions"]
+        assert arm["daily"][2]["pending_cash"] == 0
+        assert not any(event["event"] == "delisting_entitlement" for event in arm["journal"])
+        assert arm["summary"]["total_return"] is None
+
+
+def test_later_recovery_does_not_fill_earlier_coverage_gaps(tmp_path):
+    effective = START + timedelta(days=2)
+    prior = effective - timedelta(days=1)
+    manifest, path, spec = _experiment(tmp_path, [{}, {}, {}, {}])
+    _terminate(spec, "SYNZ", effective, recovery=10, pay=effective)
+    for row in spec["bars"]:
+        if row["symbol"] == "SYNZ" and row["date"] == str(prior):
+            row["open_status"] = "delisted"
+            row["close_bar"] = None
+    save_market(path, spec)
+
+    report = _run(manifest, path)
+    assert report["status"] == "INCONCLUSIVE"
+    assert report["coverage"]["observed_gaps"] == {"delisting_recovery_unknown": 1}
+    assert report["coverage"]["verified_delisting_symbol_sessions"] == 2
+    assert report["arms"]["Q0_whole"]["daily"][1]["equity"] is None
+    assert report["arms"]["Q0_whole"]["daily"][2]["equity"] == 40
+
+
+def test_conflicting_post_delisting_prices_block_comparison(tmp_path):
+    effective = START + timedelta(days=2)
+    manifest, path, spec = _experiment(tmp_path, [{}, {}, {}, {}])
+    conflicting = next(row for row in spec["bars"] if row["symbol"] == "SYNZ" and row["date"] == str(effective))
+    _terminate(spec, "SYNZ", effective, recovery=10, pay=effective, opening_status=False)
+    spec["bars"].append(conflicting)
+    save_market(path, spec)
+
+    report = _run(manifest, path)
+    assert report["status"] == "INCONCLUSIVE"
+    assert report["coverage"]["observed_gaps"] == {"conflicting_post_delisting_observation": 1}
+    assert report["arms"]["Q0_whole"]["daily"][2]["equity"] == 40
+    assert report["arms"]["Q0_whole"]["summary"]["total_return"] is None
+
+
+def test_verified_benchmark_delisting_retains_no_comparison(tmp_path):
+    effective = START + timedelta(days=1)
+    manifest, path, spec = _experiment(tmp_path, [{}, {}, {}])
+    _terminate(spec, "SPY", effective, recovery=5, pay=effective)
+    save_market(path, spec)
+
+    report = _run(manifest, path)
+    assert report["status"] == "INCONCLUSIVE"
+    assert report["coverage"]["observed_gaps"] == {"benchmark_delisting_unsupported": 2}
+    assert report["arms"]["B0"]["daily"][1]["equity"] == 20
+    assert report["arms"]["B0_matched"]["summary"]["total_return"] is None
 
 
 def test_cli_formats_permissions_and_hash_bound_review(tmp_path, capsys, monkeypatch):

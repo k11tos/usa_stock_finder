@@ -1,11 +1,11 @@
 """Benchmark and equal-weight policies over the Stage B private USD ledger."""
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_DOWN
 
 from backtests.quantus_daily import DailyLedger, Holding, Order, Receivable, ONE, ZERO
-from backtests.quantus_daily_inputs import active_snapshot
+from backtests.quantus_daily_inputs import Market, active_snapshot
 from main import normalize_exchange_name
 
 
@@ -36,12 +36,29 @@ class PassivePolicy:
         return shares.quantize(increment, rounding=ROUND_DOWN)
 
 
+def delisting_recovery_dates(market: Market) -> dict[str, date]:
+    """Index the first effective open with an evidenced cash recovery or explicit zero."""
+    dates = {}
+    for day, actions in sorted(market.actions.items()):
+        for action in actions:
+            if action.kind == "delist" and action.value is not None and action.pay is not None:
+                dates.setdefault(action.symbol, day)
+    return dates
+
+
+def recovery_known(recoveries: dict[str, date], symbol: str, day: date) -> bool:
+    """Require evidence effective by the session being evaluated."""
+    effective = recoveries.get(symbol)
+    return effective is not None and effective <= day
+
+
 class PassiveLedger(DailyLedger):  # pylint: disable=too-many-instance-attributes
     """Buy and hold one ETF or rebalance at verified snapshot boundaries."""
 
-    def __init__(self, market, snapshots, options, policy: PassivePolicy):
+    def __init__(self, market, snapshots, options, policy: PassivePolicy, recoveries: dict[str, date]):
         super().__init__(market, snapshots, options)
         self.policy = policy
+        self.recoveries = recoveries
         self.rotation = None
         self.targets: dict[str, Decimal] = {}
         self.reason = "benchmark_initial_buy" if policy.etf else "snapshot_rebalance"
@@ -56,13 +73,11 @@ class PassiveLedger(DailyLedger):  # pylint: disable=too-many-instance-attribute
                 prices[symbol] = observation.opening
         return prices
 
-    def _trim(self, symbol: str, shares: Decimal, raw: Decimal) -> None:
+    def _trim(self, symbol: str, shares: Decimal, raw: Decimal, price: Decimal) -> None:
         holding = self.positions[symbol]
-        price = self._execution_price(raw, "sell")
         proceeds = price * shares - self.options.fee
         if proceeds < ZERO:
-            self.event("open", "skip", symbol, reason="sell_fee_exceeds_proceeds", shares=shares)
-            return
+            raise ArithmeticError("rebalance_sale_fee_exceeds_proceeds")
 
         if shares == holding.shares:
             pnl = self._close_lot(symbol, proceeds)
@@ -88,10 +103,17 @@ class PassiveLedger(DailyLedger):  # pylint: disable=too-many-instance-attribute
             self.event("open", "coverage_gap", symbol, reason="ineligible_or_unverified_rebalance_member")
         return not rejected
 
+    def _verified_delisted(self, symbols) -> tuple[str, ...]:
+        if self.policy.etf:
+            return ()
+        return tuple(symbol for symbol in symbols if recovery_known(self.recoveries, symbol, self.session.day))
+
     def _plan_rotation(self, members: tuple[str, ...]) -> bool:
-        symbols = tuple(sorted(set(members) | self.positions.keys()))
+        delisted = self._verified_delisted(members)
+        eligible = tuple(symbol for symbol in members if symbol not in delisted)
+        symbols = tuple(sorted(set(eligible) | self.positions.keys()))
         opening = self._open_prices(symbols)
-        listings_verified = self._entry_listings_verified(members)
+        listings_verified = self._entry_listings_verified(eligible)
         if len(opening) != len(symbols) or not listings_verified:
             self.event("open", "defer", reason="incomplete_rebalance_universe")
             return False
@@ -100,22 +122,41 @@ class PassiveLedger(DailyLedger):  # pylint: disable=too-many-instance-attribute
             lot.shares * opening[symbol] for symbol, lot in self.positions.items()
         )
         slot = equity * (ONE - self.options.reserve_ratio) / len(members)
-        self.targets = {
+        targets = {
             symbol: self.policy.round_shares(max(ZERO, slot - self.options.fee) /
                                              self._execution_price(opening[symbol], "buy"))
-            for symbol in members
+            for symbol in eligible
         }
+        sales = []
+        blocked = False
+        for symbol, lot in sorted(self.positions.items()):
+            shares = lot.shares - targets.get(symbol, ZERO)
+            if shares > ZERO:
+                price = self._execution_price(opening[symbol], "sell")
+                if shares * price < self.options.fee:
+                    blocked = True
+                    self.event("open", "coverage_gap", symbol, reason="rebalance_sale_fee_exceeds_proceeds",
+                               shares=shares)
+                sales.append((symbol, shares, opening[symbol], price))
+        if blocked:
+            self.event("open", "defer", reason="incomplete_rebalance_disposals")
+            return False
+
+        self.targets = targets
         self.event("open", "rebalance", members=len(members), slot_usd=slot)
+        for symbol in delisted:
+            self.event("open", "skip", symbol, reason="verified_delisted_member_cash_slot")
         for symbol, target in self.targets.items():
             if not target:
                 self.event("open", "skip", symbol, reason="share_increment_or_cash_constraint")
-        for symbol, lot in sorted(self.positions.items()):
-            target = self.targets.get(symbol, ZERO)
-            if lot.shares > target:
-                self._trim(symbol, lot.shares - target, opening[symbol])
+        for sale in sales:
+            self._trim(*sale)
         return True
 
     def _buy_targets(self) -> None:
+        for symbol in self._verified_delisted(self.targets):
+            del self.targets[symbol]
+            self.event("open", "skip", symbol, reason="verified_delisted_member_cash_slot")
         missing = {
             symbol: target - (self.positions[symbol].shares if symbol in self.positions else ZERO)
             for symbol, target in self.targets.items()
@@ -126,6 +167,9 @@ class PassiveLedger(DailyLedger):  # pylint: disable=too-many-instance-attribute
             return
         if any(item.kind == "sale" for item in self.receivables):
             self.event("open", "defer", reason="awaiting_sale_settlement")
+            return
+        if any(item.kind == "delisting" and item.amount > ZERO for item in self.receivables):
+            self.event("open", "defer", reason="awaiting_delisting_payment")
             return
         opening = self._open_prices(tuple(missing))
         if len(opening) != len(missing) or not self._entry_listings_verified(missing):
