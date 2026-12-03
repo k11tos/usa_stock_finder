@@ -1,13 +1,16 @@
 """Offline regression for execution-basis ownership in issue #189."""
 
+from datetime import date
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 
 import main
+from config import StrategyConfig
 from sell_signals import SellDecision, SellReason
 from stock_operations import APIError, fetch_account_balance, fetch_stock_snapshot, fetch_us_stock_holdings
+from trailing_stop import ObservedHoldingSnapshot, load_trailing_state, save_trailing_state
 
 INCIDENT_ROWS = [
     {
@@ -63,7 +66,10 @@ def daily_run(monkeypatch, broker_api):
     )
     monkeypatch.setattr(main, "_filter_buy_candidates_by_special_situation", lambda candidates, *_: (candidates, []))
     mocks = {
-        "evaluator": ("_evaluate_and_log_sell_decisions", Mock(return_value={})),
+        "evaluator": (
+            "_evaluate_and_log_sell_decisions",
+            Mock(wraps=main._evaluate_and_log_sell_decisions, return_value={}),  # pylint: disable=protected-access
+        ),
         "trades": ("append_trade_signals", Mock()),
         "snapshots": ("append_account_snapshots", Mock()),
         "saved": ("save_json", Mock()),
@@ -73,7 +79,9 @@ def daily_run(monkeypatch, broker_api):
         monkeypatch.setattr(main, name, mock)
     monkeypatch.setattr(main, "_run_performance_report_after_trade_alert", Mock())
     monkeypatch.setattr(main, "collect_broker_equity_snapshot_safely", Mock())
-    return SimpleNamespace(payload=broker_api[1].json.return_value, **{key: mock for key, (_, mock) in mocks.items()})
+    return SimpleNamespace(
+        payload=broker_api[1].json.return_value, finder=finder, **{key: mock for key, (_, mock) in mocks.items()}
+    )
 
 
 def test_unsettled_holdings_do_not_create_new_entries(daily_run, broker_api, caplog):
@@ -262,3 +270,75 @@ def test_direct_sizing_rejects_a_conflicting_ownership_view(broker_api, caplog):
         sizes = main.calculate_share_quantities({"BLMN": 100.0, "NEW": 100.0}, finder, current_holdings=[])
     assert sizes is None
     assert "Supplied holdings disagree with the buying-power snapshot" in caplog.text
+
+
+@pytest.mark.parametrize("orderable,expected", [("4", 4), ("0", 0), (None, 0), ("10", 10)])
+def test_trailing_exit_preserves_activation_and_high_for_residual_position(daily_run, monkeypatch, orderable, expected):
+    daily_run.evaluator.return_value = DEFAULT
+    daily_run.finder.current_price["BLMN"] = 108.0
+    daily_run.finder.check_avsl_sell_signal = lambda: {}
+    daily_run.finder.get_trend_template_diagnostics = lambda _: {}
+    daily_run.finder.is_special_situation_price_pinned = lambda _: False
+    daily_run.finder.get_atr = lambda *_: 2.0
+    daily_run.payload["output1"] = [
+        {
+            "pdno": "BLMN",
+            "ccld_qty_smtl1": "10",
+            "cblc_qty13": "10",
+            "ord_psbl_qty1": orderable,
+            "avg_unpr3": "100",
+            "ovrs_now_pric1": "108",
+        }
+    ]
+    monkeypatch.setattr(StrategyConfig, "TRAILING_ENABLED", True)
+    monkeypatch.setattr(StrategyConfig, "TRAILING_MIN_PROFIT_PCT", 0.10)
+    monkeypatch.setattr(StrategyConfig, "TRAILING_ATR_MULTIPLIER", 5.0)
+    entry_date = date(2026, 12, 1)
+    segment = ObservedHoldingSnapshot(entry_date, 10.0, 100.0, "first-holding-run")
+    monkeypatch.setattr("sell_signals.get_observed_holding_history", lambda _: [segment])
+    cooldown = Mock()
+    monkeypatch.setattr("sell_signals.record_stop_loss_event", cooldown)
+    state = {
+        "activated": True,
+        "highest_close": 120.0,
+        "last_update": entry_date.isoformat(),
+        "observed_holding_since": entry_date.isoformat(),
+        "observed_holding_run_id": segment.run_id,
+    }
+    other_holding = {"activated": True, "highest_close": 99.0}
+    save_trailing_state({"BLMN": state, "OTHER": other_holding})
+
+    main.main()
+
+    cooldown.assert_called_once()
+    sells = [row for row in daily_run.trades.call_args.args[0] if row["side"] == "SELL"]
+    assert [(row["reason"], row["quantity"]) for row in sells] == ([("TRAILING", expected)] if expected else [])
+    persisted = load_trailing_state()
+    assert persisted["OTHER"] == other_holding
+    if expected < 10:
+        assert persisted["BLMN"]["activated"] is True
+        assert persisted["BLMN"]["highest_close"] == 120.0
+        assert persisted["BLMN"]["observed_holding_run_id"] == segment.run_id
+    else:
+        assert "BLMN" not in persisted
+
+
+@pytest.mark.parametrize("broker_value,expected", [("0", 250.0), ("251", 251.0)])
+def test_broker_valuation_or_execution_fallback_is_persisted(daily_run, broker_value, expected):
+    daily_run.payload["output1"] = [
+        {
+            "pdno": "BLMN",
+            "ccld_qty_smtl1": "10",
+            "cblc_qty13": "1",
+            "ovrs_now_pric1": "25",
+            "frcr_evlu_amt2": broker_value,
+        }
+    ]
+
+    main.main()
+
+    row = daily_run.snapshots.call_args.args[0][0]
+    assert row["symbol"] == "BLMN"
+    assert row["quantity"] == 10.0
+    assert row["market_value_usd"] == expected
+    assert row["total_equity_usd"] == 1000.0 + expected

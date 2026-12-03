@@ -55,7 +55,13 @@ from live_performance_logger import (
 )
 from logging_setup import setup_logging
 from performance_report_runner import run_performance_report_safely
-from sell_signals import SellDecision, SellReason, evaluate_sell_decisions, select_current_price
+from sell_signals import (
+    SellDecision,
+    SellReason,
+    clear_trailing_state_for_full_exits,
+    evaluate_sell_decisions,
+    select_current_price,
+)
 from stock_analysis import UsaStockFinder
 from stock_operations import (
     APIError,
@@ -1364,6 +1370,7 @@ def _evaluate_and_log_sell_decisions(
         selected_not_sell=not_sell_items,
         avsl_signals=avsl_signals,
         holding_trend_exit_signals=holding_trend_exit_signals,
+        reset_trailing_on_exit=False,
     )
 
     stop_loss_count = sum(1 for d in sell_decisions.values() if d.reason == SellReason.STOP_LOSS)
@@ -1760,6 +1767,7 @@ def main() -> None:
         symbol: decision for symbol, decision in sell_decisions.items()
         if 0 < decision.quantity <= (sell_quantities or {}).get(symbol, {}).get("shares_to_sell", 0)
     }
+    clear_trailing_state_for_full_exits(full_exit_decisions)
     final_items = update_final_items(us_stock_holdings, actionable_buy_items, not_sell_items, full_exit_decisions)
     daily_message = build_daily_report_message(
         report_date=str(date.today()),

@@ -358,7 +358,7 @@ def _holding_detail(row: dict[str, Any], symbol: str, quantity: float, orderable
     market_price = _parse_quantity(quoted_price)
     current_price = avg_price if quoted_price is None else _to_float(quoted_price)
     evaluation_amount = _parse_quantity(row.get("frcr_evlu_amt2", row.get("evlu_amt")))
-    if evaluation_amount is None:
+    if evaluation_amount is None or evaluation_amount == 0.0:
         evaluation_amount = quantity * market_price if market_price is not None else 0.0
 
     profit_loss = _to_float(row.get("evlu_pfls_amt2"))
