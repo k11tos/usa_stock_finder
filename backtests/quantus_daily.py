@@ -76,7 +76,9 @@ class Receivable:
     kind: str
 
 
-class _Ledger:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
+class DailyLedger:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
+    """Shared research accounting and the Stage B Core-only policy."""
+
     def __init__(self, market: Market, snapshots: tuple[Snapshot, ...], options: DailyOptions):
         self.market = market
         self.snapshots = snapshots
@@ -356,14 +358,17 @@ class _Ledger:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             "coverage_gaps": sorted(self.gaps),
         })
 
-    def step(self, index: int) -> None:
-        """Apply open actions and fills, then evaluate signals and the close mark."""
+    def _begin_session(self, index: int) -> None:
         self.index = index
         self.traded = ZERO
         self.gaps = set()
         self.delisted.update(self.market.delistings.get(self.session.day, ()))
         self._actions()
         self._settle()
+
+    def step(self, index: int) -> None:
+        """Apply open actions and fills, then evaluate signals and the close mark."""
+        self._begin_session(index)
         self._fill_orders()
         snapshot = active_snapshot(self.snapshots, self.session.signal)
         membership = snapshot.symbols if snapshot else ()
@@ -407,11 +412,16 @@ class _Ledger:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         }
 
 
+def run_daily_ledger(ledger: DailyLedger) -> DailyLedger:
+    """Run an offline ledger on the inclusive market session window."""
+    with localcontext(Context(prec=40)):
+        for index, session in enumerate(ledger.market.sessions):
+            if ledger.market.start <= session.day <= ledger.market.end:
+                ledger.step(index)
+    return ledger
+
+
 def simulate_daily(market: Market, snapshots: tuple[Snapshot, ...], options: DailyOptions) -> dict:
     """Run a cash-only initial portfolio without broker, storage or network calls."""
     with localcontext(Context(prec=40)):
-        ledger = _Ledger(market, snapshots, options)
-        for index, session in enumerate(market.sessions):
-            if market.start <= session.day <= market.end:
-                ledger.step(index)
-        return ledger.result()
+        return run_daily_ledger(DailyLedger(market, snapshots, options)).result()
