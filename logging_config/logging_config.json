@@ -45,6 +45,9 @@
       }
     },
     "loggers": {
+      "httpx": {
+        "level": "WARNING"
+      },
       "root": {
         "level": "DEBUG",
         "handlers": [

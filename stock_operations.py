@@ -46,6 +46,12 @@ logger = logging.getLogger(__name__)
 class APIError(Exception):
     """Custom exception for API-related errors."""
 
+    def __init__(self, message: str, *, safe_reason: str | None = None):
+        super().__init__(message)
+        # Set only from fixed descriptions. Broker payloads and exception text
+        # must never be used as an operator-facing reason.
+        self.safe_reason = safe_reason
+
 _TOKEN_CACHE_PATH = "token.dat"
 # KIS documents EGW00123 as an expired access-token response. Keep this
 # allowlist intentionally narrow: nonzero rt_cd values have many unrelated
@@ -281,12 +287,18 @@ def _fetch_present_balance(currency_code: str) -> dict[str, Any]:
             logger.warning("KIS present balance request failed (attempt %d/%d)", attempt + 1, APIConfig.MAX_RETRIES)
             continue
         if not isinstance(balance, dict):
-            raise APIError("Invalid KIS present balance response shape")
+            raise APIError(
+                "Invalid KIS present balance response shape",
+                safe_reason="KIS 잔고 응답 형식이 올바르지 않습니다",
+            )
         if balance.get("rt_cd") == "0":
             if currency_code == "02" and response.headers.get("tr_cont") not in ("", "D", "E"):
                 # Mojito 0.1.6 returns JSON alone. A continuation or missing
                 # header cannot establish complete ownership for a trade run.
-                raise APIError("Incomplete KIS holdings snapshot: missing or nonterminal continuation header")
+                raise APIError(
+                    "Incomplete KIS holdings snapshot: missing or nonterminal continuation header",
+                    safe_reason="KIS 잔고 응답이 완전하지 않습니다",
+                )
             return balance
         if _is_kis_token_rejection(balance):
             if not token_refresh_attempted:
@@ -297,7 +309,10 @@ def _fetch_present_balance(currency_code: str) -> dict[str, Any]:
                 logger.warning("KIS present balance authentication remained rejected after token refresh")
             continue
         logger.warning("KIS present balance API unsuccessful (attempt %d/%d)", attempt + 1, APIConfig.MAX_RETRIES)
-    raise APIError("Failed to fetch KIS present balance after configured attempts") from None
+    raise APIError(
+        "Failed to fetch KIS present balance after configured attempts",
+        safe_reason="KIS 잔고 조회 요청이 실패했습니다",
+    ) from None
 
 
 def fetch_overseas_portfolio_equity() -> dict[str, Any]:
@@ -388,15 +403,24 @@ def fetch_stock_snapshot() -> StockSnapshot:
     balance = _fetch_present_balance("02")
     rows = balance.get("output1")
     if not isinstance(rows, list):
-        raise APIError("Invalid or missing KIS holdings output1")
+        raise APIError(
+            "Invalid or missing KIS holdings output1",
+            safe_reason="KIS 잔고 보유 목록이 누락되었거나 형식이 올바르지 않습니다",
+        )
     holdings = []
     seen = set()
     for row in rows:
         symbol = normalize_holding_symbol(row.get("pdno")) if isinstance(row, dict) else ""
         if not symbol:
-            raise APIError("Invalid symbol in KIS holdings snapshot")
+            raise APIError(
+                "Invalid symbol in KIS holdings snapshot",
+                safe_reason="KIS 잔고에 올바르지 않은 종목 정보가 있습니다",
+            )
         if symbol in seen:
-            raise APIError(f"Duplicate or conflicting KIS holdings rows for {symbol}")
+            raise APIError(
+                f"Duplicate or conflicting KIS holdings rows for {symbol}",
+                safe_reason="KIS 잔고에 중복되거나 상충하는 보유 내역이 있습니다",
+            )
         seen.add(symbol)
 
         execution = _parse_quantity(row.get("ccld_qty_smtl1"))
@@ -404,7 +428,10 @@ def fetch_stock_snapshot() -> StockSnapshot:
         orderable = _parse_quantity(row.get("ord_psbl_qty1"))
         logger.info("KIS holding %s execution=%s settled=%s orderable=%s", symbol, execution, settled, orderable)
         if execution is None:
-            raise APIError(f"Unknown KIS execution quantity for {symbol}")
+            raise APIError(
+                f"Unknown KIS execution quantity for {symbol}",
+                safe_reason="KIS 잔고의 체결 기준 보유 수량을 확인할 수 없습니다",
+            )
         if execution > 0:
             holdings.append(_holding_detail(row, symbol, execution, orderable))
 

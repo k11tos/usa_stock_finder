@@ -1,10 +1,12 @@
 """Offline regression for execution-basis ownership in issue #189."""
 
+import logging
 from datetime import date
 from types import SimpleNamespace
-from unittest.mock import DEFAULT, Mock
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import pytest
+from telegram.error import Forbidden, NetworkError
 
 import main
 from config import StrategyConfig
@@ -164,7 +166,8 @@ def test_unknown_execution_quantity_blocks_the_trade_run(daily_run, quantity, ca
     with caplog.at_level("INFO"):
         main.main()
 
-    assert "Trade run skipped: incomplete or ambiguous broker holdings" in caplog.text
+    assert any(record.levelno == logging.ERROR and "체결 기준 보유 수량" in record.message for record in caplog.records)
+    assert "당일 매수·매도 판단을 중단했습니다" in daily_run.report.call_args.args[0]
     assert "BUY_SIZE" not in caplog.text
     daily_run.trades.assert_not_called()
     daily_run.saved.assert_not_called()
@@ -342,3 +345,80 @@ def test_broker_valuation_or_execution_fallback_is_persisted(daily_run, broker_v
     assert row["quantity"] == 10.0
     assert row["market_value_usd"] == expected
     assert row["total_equity_usd"] == 1000.0 + expected
+
+
+@pytest.fixture
+def balance_failure_run(monkeypatch, broker_api, tmp_path):
+    """Keep the real notification path and isolate account state and external calls."""
+    monkeypatch.setattr(main, "_load_and_validate_runtime_prerequisites", lambda: True)
+    monkeypatch.setattr(main, "generate_run_metadata", lambda: ("test-run", "2026-12-03"))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-bot-secret")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "test-chat-secret")
+    bot = Mock(sendMessage=AsyncMock())
+    monkeypatch.setattr("telegram_utils.telegram.Bot", Mock(return_value=bot))
+    strategy = Mock(side_effect=AssertionError("strategy must not run without a validated balance"))
+    monkeypatch.setattr(main, "_prepare_finder_and_candidates", strategy)
+    state = {
+        "data/live/trade_signals.csv": b"existing trade signals\n",
+        "data/data.json": b'["HELD"]\n',
+        "data/trailing_state.json": b'{"HELD": {"activated": true, "highest_close": 120}}\n',
+    }
+    for name, content in state.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    yield broker_api, bot
+
+    strategy.assert_not_called()
+    assert {
+        str(path.relative_to(tmp_path)): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()
+    } == state
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        ("api", "KIS 잔고 조회 요청이 실패했습니다"),
+        ("validation", "KIS 잔고 보유 목록이 누락되었거나 형식이 올바르지 않습니다"),
+        ("unknown", "KIS 잔고 조회 또는 검증 중 오류가 발생했습니다"),
+    ],
+)
+def test_balance_failure_sends_one_sanitized_alert(balance_failure_run, monkeypatch, caplog, failure, reason):
+    (_, response), bot = balance_failure_run
+    private_details = "test-account-secret test-bot-secret test-chat-secret"
+    if failure == "api":
+        response.json.return_value = {"rt_cd": "1", "msg1": private_details}
+    elif failure == "validation":
+        response.json.return_value.pop("output1")
+    else:
+        monkeypatch.setattr(main, "fetch_stock_snapshot", Mock(side_effect=APIError(private_details)))
+
+    main.main()
+
+    bot.sendMessage.assert_awaited_once()
+    message = bot.sendMessage.call_args.kwargs["text"]
+    assert "2026-12-03" in message
+    assert "잔고 조회 실패" in message
+    assert "당일 매수·매도 판단을 중단했습니다" in message
+    assert reason in message
+    assert any(record.levelno == logging.ERROR and reason in record.message for record in caplog.records)
+    for secret in private_details.split():
+        assert secret not in message
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("error_type", [NetworkError, Forbidden])
+def test_balance_alert_delivery_failure_logs_sanitized_error(balance_failure_run, caplog, error_type):
+    (_, response), bot = balance_failure_run
+    response.headers["tr_cont"] = "M"
+    secret = "test-bot-secret/test-chat-secret"
+    bot.sendMessage.side_effect = error_type(secret)
+
+    main.main()
+
+    bot.sendMessage.assert_awaited_once()
+    errors = [record.message for record in caplog.records if record.levelno == logging.ERROR]
+    assert any("잔고" in message and "응답이 완전하지 않습니다" in message for message in errors)
+    assert "Balance failure Telegram alert delivery failed" in errors
+    assert secret not in caplog.text

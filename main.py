@@ -1645,8 +1645,14 @@ def main() -> None:
 
     try:
         snapshot = fetch_stock_snapshot()
-    except APIError as e:
-        logger.info("Trade run skipped: incomplete or ambiguous broker holdings: %s", e)
+    except APIError as exc:
+        reason = exc.safe_reason or "KIS 잔고 조회 또는 검증 중 오류가 발생했습니다"
+        logger.error("Trade run skipped: %s", reason)
+        _send_daily_report(
+            f"usa_stock_finder 잔고 조회 실패 ({run_date})\n"
+            f"당일 매수·매도 판단을 중단했습니다.\n원인: {reason}",
+            failure_alert=True,
+        )
         return
 
     current_holdings_detail = snapshot.holdings
@@ -1821,14 +1827,19 @@ def main() -> None:
     collect_broker_equity_snapshot_safely(run_id, run_date)
 
 
-def _send_daily_report(daily_message: str) -> None:
+def _send_daily_report(daily_message: str, *, failure_alert: bool = False) -> None:
     """Send exactly one already-composed daily Telegram report."""
     bot_token = EnvironmentConfig.get("TELEGRAM_BOT_TOKEN")
     chat_id = EnvironmentConfig.get("TELEGRAM_CHAT_ID")
     if bot_token and chat_id:
         try:
-            asyncio.run(send_telegram_message(bot_token=bot_token, chat_id=chat_id, message=daily_message))
+            asyncio.run(send_telegram_message(
+                bot_token=bot_token, chat_id=chat_id, message=daily_message, raise_on_network_error=failure_alert,
+            ))
         except Exception as exc:
+            if failure_alert:
+                logger.error("Balance failure Telegram alert delivery failed")
+                return
             logger.warning("Daily Telegram notification failed: %s", str(exc))
             raise
         logger.debug(daily_message)
