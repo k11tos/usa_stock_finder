@@ -125,6 +125,9 @@ reviewed operating policy actually skips that KST date. If Cron still runs,
 the date remains `scheduled`, regardless of market closure. Unknown future
 holiday decisions must not be pre-approved as closed.
 
+Use the [offline calendar updater and operator runbook](krw_observation_calendar_maintenance.md)
+to plan and apply a bounded range from a reviewed KST policy.
+
 Missing/unreadable/empty/malformed calendars, duplicate dates or pending rows
 fail closed. Missing date coverage, a skipped scheduled date, or a snapshot on
 a declared closed date invalidates the affected interval. A scheduled missing
