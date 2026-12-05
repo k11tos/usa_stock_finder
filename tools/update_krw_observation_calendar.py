@@ -11,13 +11,14 @@ import os
 import re
 import stat
 import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from tools.broker_equity import KST
 from tools.krw_twr import CALENDAR_HEADERS, load_observation_calendar
+from tools.reviewed_csv import READ_FLAGS, replace_csv, writer_lock
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 POLICY_FIELDS = {
@@ -25,7 +26,6 @@ POLICY_FIELDS = {
     "weekdays", "reviewed", "review_ref", "exceptions",
 }
 EXCEPTION_FIELDS = {"date", "collection", "reviewed", "review_ref"}
-READ_FLAGS = os.O_NONBLOCK | os.O_NOFOLLOW
 
 
 def _iso_date(value: str) -> date:
@@ -106,18 +106,6 @@ def _schedule_rows(policy, exceptions, start, end):
             yield day.isoformat(), collection, "verified", source, "Reviewed KST collector weekdays"
 
 
-@contextmanager
-def _writer_lock(path):
-    # The sidecar stays at the same inode across calendar replacements.
-    lock_path = path.with_name(path.name + ".lock")
-    with os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT | READ_FLAGS, 0o600), "rb") as lock:
-        info = os.fstat(lock.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022:
-            raise ValueError("Calendar sidecar must be a regular, privately writable file.")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
 def _read_existing(path):
     try:
         descriptor = os.open(path, os.O_RDONLY | READ_FLAGS)
@@ -164,28 +152,6 @@ def _append_rows(staged, original, additions):
     staged.write(output.getvalue().encode("utf-8"))
 
 
-def _replace(staged, path, previous):
-    descriptor = staged.fileno()
-    if previous is not None:
-        info = os.fstat(descriptor)
-        if (info.st_uid, info.st_gid) != (previous.st_uid, previous.st_gid):
-            os.fchown(descriptor, previous.st_uid, previous.st_gid)
-    mode = stat.S_IMODE(previous.st_mode) if previous is not None else 0o600
-    os.fchmod(descriptor, mode)
-    os.fsync(descriptor)
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.replace(staged.name, path)
-        try:
-            os.fsync(directory)
-        except OSError as exc:
-            raise ValueError(
-                "Calendar replaced, but directory sync failed. Verify the target before retrying."
-            ) from exc
-    finally:
-        os.close(directory)
-
-
 def _update(path, rows, apply):
     original, previous = _read_existing(path)
     # A plan never creates files in the calendar directory.
@@ -197,7 +163,7 @@ def _update(path, rows, apply):
             _append_rows(staged, original, additions)
             _validated_days(staged)
             if apply:
-                _replace(staged, path, previous)
+                replace_csv(staged, path, previous, "Calendar")
     return additions, no_ops, conflicts
 
 
@@ -212,7 +178,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         rows = _planned_rows(args.policy, _iso_date(args.start), _iso_date(args.end))
-        with _writer_lock(args.calendar) if args.apply else nullcontext():
+        with writer_lock(args.calendar, "Calendar") if args.apply else nullcontext():
             additions, no_ops, conflicts = _update(args.calendar, rows, args.apply)
     except (OSError, ValueError) as exc:
         if isinstance(exc, OSError):
