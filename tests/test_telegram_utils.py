@@ -9,6 +9,8 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from telegram_utils import build_performance_summary_message, send_telegram_message
 
 
@@ -219,3 +221,29 @@ class TestTelegramUtils(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize(("status", "body", "confirmed"), [
+    (200, b'{"ok":true,"result":{"message_id":12,"date":1760000000,"chat":{"id":1,"type":"private"}}}', True),
+    (200, b'{"ok":false,"result":{"message_id":12,"date":1760000000,"chat":{"id":1,"type":"private"}}}', False),
+    (200, b'{"ok":true,"result":null}', False),
+    (502, b"raw response containing private-chat and private-token", False),
+])
+def test_private_telegram_transport_requires_receipt_and_redacts(monkeypatch, caplog, status, body, confirmed):
+    import telegram
+    import telegram_utils
+
+    async def reply(*_args, **_kwargs):
+        return status, body
+
+    # Exercise SDK handling without sending a request, including malformed JSON at debug level.
+    monkeypatch.setattr(telegram.request.HTTPXRequest, "do_request", reply)
+    with caplog.at_level("DEBUG"):
+        delivery = telegram_utils.send_private_telegram_message("private-token", "private-chat", "test message")
+        if confirmed:
+            asyncio.run(delivery)
+        else:
+            with pytest.raises(telegram.error.TelegramError):
+                asyncio.run(delivery)
+    assert "private-token" not in caplog.text
+    assert "private-chat" not in caplog.text

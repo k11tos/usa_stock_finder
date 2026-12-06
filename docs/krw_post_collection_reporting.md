@@ -21,7 +21,7 @@ metrics-only follow-up requires `PERFORMANCE_REPORT_TELEGRAM_ENABLED=true`,
 `PERFORMANCE_REPORT_PUBLISH_LATEST=true`, a configured
 `PERFORMANCE_REPORT_URL`, and a validated latest bundle for the newly
 collected observation. A report retry can validate an already persisted
-observation and will leave Telegram alone. The normal daily notification
+observation without repeating the metrics message. The normal daily notification
 still runs once per daily execution.
 
 ## Report-only preview in the Python 3.12 image
@@ -97,3 +97,105 @@ transaction spanning root, latest and history or power-loss durability.
 At Stage F, preview a copied run, verify the expected identity and N/A
 behavior, and obtain operator approval for the daily digest and optional
 follow-up before enabling the flag.
+
+## Stage E operational diagnostics
+
+`PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED` defaults to `false`. It applies
+only to the scheduled post-collection KRW route and requires the Stage D
+post-collection, report generation and snapshot collection flags. It works
+independently of `PERFORMANCE_REPORT_TELEGRAM_ENABLED`, which controls the
+optional validated metrics message. Keep the new flag off until Stage F.
+The report-only command has no Telegram or diagnostic state path, even if
+the feature flags are set.
+
+An operational message uses the scheduled KST date, stable reason codes,
+confirmed report status, and affected interval dates and counts where
+available. It omits broker responses, account identifiers, holdings,
+amounts, evidence references and exception payloads. When the latest
+bundle matches the run, it can include the configured report URL if it is
+a plain HTTP(S) link without user info, query, fragment, or encoded path.
+Configure a link whose hostname and path can be shared with the
+notification recipients. If publication fails or cannot be verified, the
+message says an older latest may still be present. Root-only successful
+publication is explicitly identified and does not link to latest.
+
+| Code | Operator action |
+| --- | --- |
+| `flow_missing`, `flow_pending` | Use the [external-flow batch CLI](krw_external_flow_maintenance.md) on private copies. Review only the new missing or pending boundaries. If the ledger is unreadable or invalid, restore or reconcile the retained evidence first. Empty results cannot establish zero flow. |
+| `flow_timing` | Review the exact boundary valuations and event timing privately. Leave TWR at N/A when timing remains ambiguous or intraday. |
+| `calendar_gap`, `calendar_conflict` | Reconcile the reviewed KST policy, dates and exceptions using the [calendar CLI](krw_observation_calendar_maintenance.md). |
+| `scheduled_observation_missing` | Check the scheduler and collector for the date in the report. A failed run does not make a scheduled date closed. |
+| `snapshot_missing`, `snapshot_rejected`, `snapshot_ambiguous`, `snapshot_stale` | Compare the expected run and the persisted selected KST timestamp. Inspect rejected or tied records privately. |
+| `collector_failed` | Check the collector's sanitized failure status, read-only broker availability and snapshot mount. A container exit alone does not establish successful collection. |
+| `inputs_changed` | Wait for input maintenance to finish, then retry report-only using the same expected persisted run and date. |
+| `generation_failed` | Check the report log, input access and writable Matplotlib cache. |
+| `publication_failed`, `publication_mismatch` | Check output paths and permissions. Compare the scheduled report identity in the root and each requested latest or history destination before using the bundles. Each Stage D destination is published separately, so root, latest and history can differ after a failure. |
+| `twr_unavailable` | Review the observation count and the report's interval and portfolio validation evidence. |
+| `benchmark_unavailable` | Check benchmark and FX coverage. The portfolio TWR may still be validated. Mixed-duration volatility N/A is expected and does not produce an alert. |
+
+### State, concurrency, and delivery
+
+State lives at `/py_app/data/live/krw_report_diagnostics.json` in the existing
+writable private `/py_app/data` mount. The actual deployment must resolve
+that subdirectory to the same durable mount as the broker snapshots across
+container recreation. The container user owns the state and its stable
+`.json.lock` sidecar, both created with mode `0600`. Keep them outside all
+served report paths. The JSON schema is versioned and the file is limited
+to 128 KiB. Each update stages in the same directory, syncs the file,
+atomically replaces the target, and syncs the parent. The sidecar inode
+stays in place across these replacements.
+
+The first observation of each reason is eligible for delivery. Contiguous
+intervals with the same evidence issue extend the stored span without
+another alert. A disjoint span or different reason can produce a new
+alert. Disabled and superseded runs leave state alone. Recovery requires
+a current, fully validated portfolio result with verified publication.
+Recovery of a publication issue also requires verifying the destinations
+that were requested when it occurred. Benchmark recovery requires available
+configured comparisons.
+A stale, failed, or unverified report cannot produce a recovery message.
+No periodic reminders are sent.
+
+The diagnostic sidecar serializes observations and delivery attempts.
+Report identity is checked under the scheduled-report lock, which is
+released before Telegram I/O. Evidence locks are also released before
+delivery. Contention defers processing to the next eligible scheduled
+run. The private Bot API request allows up to eight seconds for one
+attempt. An accepted response with a message ID is required to record
+successful delivery. Missing credentials or a failed send leave pending
+transitions retryable when still applicable. A timeout with unknown
+delivery, or a crash after sending and before committing state, can
+repeat a message. External delivery is at least once when retries
+eventually succeed. Publication can advance after identity verification
+while Telegram is in flight, so the notification identifies the
+observed KST date.
+
+Corrupt, oversized, linked, or overly permissive state stops diagnostic
+delivery and records a sanitized warning. During an approved maintenance
+window with scheduled writers stopped, retain a private backup of the
+suspect JSON and restore a known valid state file with the container
+user as owner and mode `0600`. Keep the sidecar inode in place. If there
+is no valid backup, explicitly archive the unusable state before
+starting with an absent file. The next eligible run may repeat notices
+after this reset. A post-replacement sync failure calls for checking
+the on-disk state before retrying.
+
+### Stage F checks
+
+Use the [production rollout runbook](production_rollout.md) to verify the
+pinned image, effective settings, mount sources, ownership and rollback
+before changing any flags. Include `MPLCONFIGDIR` in the verification and
+ensure the service user has a writable cache location such as
+`/tmp/matplotlib`. Confirm that the private state and sidecar persist
+across recreation and are absent from report output. Back up private
+diagnostic state along with the existing data mount.
+
+Verify the report-only path with private copied evidence and no Telegram
+egress. Test first issue, repeated backlog, recovery and failed delivery
+with synthetic inputs and a mocked transport. After explicit operator
+approval, observe the next scheduled production run and compare its
+collector and report status with the published identity. Existing early
+exits, including failures before the daily message or collection, can
+bypass diagnostics. Monitor those in the scheduler and existing
+operational logs. Diagnostics do not provide a heartbeat for missed
+launches or early exits.

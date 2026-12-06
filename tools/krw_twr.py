@@ -64,19 +64,26 @@ class ObservationCalendar:
 
     def interval_reason(self, start: pd.Timestamp, end: pd.Timestamp) -> str:
         """Require complete date coverage and no skipped scheduled observation."""
+        return next((reason for _, reason in self.interval_issues(start, end)), "")
+
+    def interval_issues(self, start: pd.Timestamp, end: pd.Timestamp):
+        """Yield stable evidence codes alongside the existing report wording."""
         if self.warnings:
-            return self.warnings[0]
+            yield "calendar_gap", self.warnings[0]
+            return
         for day in pd.date_range(start.date(), end.date()):
             key = day.strftime("%Y-%m-%d")
             state = self.days.get(key)
             if state is None:
-                return f"Observation calendar coverage unknown on {key}; interval TWR is N/A."
-            if day.date() in {start.date(), end.date()}:
+                yield "calendar_gap", f"Observation calendar coverage unknown on {key}; interval TWR is N/A."
+            elif day.date() in {start.date(), end.date()}:
                 if state != "scheduled":
-                    return f"Unexpected observation on closed collection date {key}; reconcile calendar."
+                    yield (
+                        "calendar_conflict",
+                        f"Unexpected observation on closed collection date {key}; reconcile calendar.",
+                    )
             elif state == "scheduled":
-                return f"Missing scheduled observation on {key}; interval TWR is N/A."
-        return ""
+                yield "scheduled_observation_missing", f"Missing scheduled observation on {key}; interval TWR is N/A."
 
 
 def load_observation_calendar(path: str | Path = DEFAULT_OBSERVATION_CALENDAR) -> ObservationCalendar:
@@ -194,22 +201,23 @@ def _interval_flows(ledger: ExternalFlowLedger, start: pd.Timestamp, end: pd.Tim
     coverage = [row for row in rows if row["classification"] in ATTESTATIONS]
     if (len(coverage) != 1 or coverage[0]["classification"] != "complete"
             or any(row["verification_status"] != "verified" for row in rows)):
-        return "unknown", None, None, "External cash-flow completeness is unknown or incomplete."
+        return ("unknown", None, None, "External cash-flow completeness is unknown or incomplete.",
+                "flow_pending" if rows else "flow_missing")
     flows = [row for row in rows if row["classification"] not in ATTESTATIONS]
     status = "verified_nonzero" if flows else "verified_zero"
     if any(row["timing"] not in {"start", "end"} for row in flows):
         return status, None, None, (
             "Intraday or unknown flow timing lacks boundary valuations; exact interval TWR is N/A."
-        )
+        ), "flow_timing"
     start_flow = sum((row["amount_krw"] for row in flows if row["timing"] == "start"), Fraction(0))
     end_flow = sum((row["amount_krw"] for row in flows if row["timing"] == "end"), Fraction(0))
-    return status, start_flow, end_flow, ""
+    return status, start_flow, end_flow, "", None
 
 
 def _interval_result(previous: dict, current: dict, ledger: ExternalFlowLedger,
-                     calendar: ObservationCalendar) -> dict:
+                     calendar: ObservationCalendar, issues: list[tuple[str, str, str]] | None) -> dict:
     start, end = _timestamp(previous["fetched_at_kst"]), _timestamp(current["fetched_at_kst"])
-    status, start_flow, end_flow, reason = _interval_flows(ledger, start, end)
+    status, start_flow, end_flow, reason, flow_issue = _interval_flows(ledger, start, end)
     result = {
         "run_date": current["run_date"], "interval_start": start.isoformat(), "interval_end": end.isoformat(),
         "flow_status": status, "start_flow_krw": None if start_flow is None else float(start_flow),
@@ -231,7 +239,16 @@ def _interval_result(previous: dict, current: dict, ledger: ExternalFlowLedger,
                         f"(threshold > {LONG_GAP_DAYS}).")
     if warnings:
         result["gap_warning"] = " ".join(warnings) + " No snapshots or flows inferred; verify the entire interval."
-    calendar_reason = calendar.interval_reason(start, end)
+    if issues is None:
+        calendar_reason = calendar.interval_reason(start, end)
+    else:
+        calendar_issues = list(calendar.interval_issues(start, end))
+        calendar_reason = calendar_issues[0][1] if calendar_issues else ""
+        # Count each interval once per code, including simultaneous evidence gaps.
+        codes = list(dict.fromkeys(code for code, _ in calendar_issues))
+        if flow_issue:
+            codes.append(flow_issue)
+        issues.extend((code, start.date().isoformat(), end.date().isoformat()) for code in codes)
     if calendar_reason:
         result["reason"] = calendar_reason + (" " + reason if reason else "")
         return result
@@ -295,7 +312,8 @@ def interval_volatility(curve: pd.DataFrame) -> tuple[pd.Series, dict]:
 
 def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date: str | None = None,
                   end_date: str | None = None, rejected_records: bool = False,
-                  calendar: ObservationCalendar | None = None) -> tuple[pd.DataFrame, dict]:
+                  calendar: ObservationCalendar | None = None,
+                  issues: list[tuple[str, str, str]] | None = None) -> tuple[pd.DataFrame, dict]:
     """Keep later valid returns, but never restart/link an index after an invalid interval."""
     calendar = calendar if calendar is not None else load_observation_calendar()
     rows = []
@@ -323,7 +341,7 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
         rows[0].update(twr_index=None, drawdown_pct=None)
     for previous, current in zip(observations, observations[1:]):
         try:
-            row = _interval_result(previous, current, ledger, calendar)
+            row = _interval_result(previous, current, ledger, calendar, issues)
         except (ValueError, TypeError, OverflowError, ZeroDivisionError):
             row = dict.fromkeys(CURVE_COLUMNS)
             row.update(run_date=current["run_date"], flow_status="unknown", return_valid=False,

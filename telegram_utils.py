@@ -16,6 +16,8 @@ Main Functions:
     - send_telegram_message(): Asynchronously sends a message to a specified Telegram chat
 """
 
+import json
+import logging
 import math
 
 import telegram
@@ -138,3 +140,35 @@ async def send_telegram_message(
         if raise_on_network_error:
             raise
         print("Network error occurred while sending the message.")
+
+
+class _PrivateTelegramBot(telegram.Bot):
+    """Silence SDK debug output containing the request URL and chat ID."""
+
+    _LOGGER = logging.Logger(__name__ + ".private_transport", level=logging.CRITICAL + 1)
+
+
+class _PrivateTelegramRequest(telegram.request.HTTPXRequest):
+    """Parse the Bot API response without logging malformed response bodies."""
+
+    @staticmethod
+    def parse_json_payload(payload: bytes) -> dict:
+        try:
+            response = json.loads(payload)
+        except (ValueError, RecursionError):
+            raise telegram.error.TelegramError("Invalid diagnostic response") from None
+        if (not isinstance(response, dict) or response.get("ok") is not True
+                or not isinstance(response.get("result"), dict)):
+            raise telegram.error.TelegramError("Diagnostic response did not confirm success")
+        return response
+
+
+async def send_private_telegram_message(bot_token: str, chat_id: str, message: str) -> None:
+    """Send one operational message; propagate failures and require a confirmed receipt."""
+    if len(message.encode("utf-16-le")) > 8192:
+        raise ValueError("Diagnostic message exceeds the Telegram limit")
+    async with _PrivateTelegramRequest() as request:
+        bot = _PrivateTelegramBot(bot_token, request=request, get_updates_request=request)
+        receipt = await bot.send_message(chat_id=chat_id, text=message, disable_web_page_preview=True)
+        if not isinstance(receipt, telegram.Message) or receipt.message_id <= 0:
+            raise telegram.error.TelegramError("Diagnostic delivery was not confirmed")

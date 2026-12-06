@@ -42,10 +42,14 @@ import pandas as pd
 import yfinance as yf
 from dotenv import load_dotenv
 
-from broker_equity_snapshot_runner import broker_equity_collection_enabled, collect_broker_equity_snapshot_safely
+from broker_equity_snapshot_runner import (
+    CollectionOutcome, broker_equity_collection_enabled, collect_broker_equity_snapshot,
+    collect_broker_equity_snapshot_safely,
+)
 from config import ConfigError, EnvironmentConfig, InvestmentConfig, ScheduleConfig, StrategyConfig
 from file_utils import load_json, read_csv_first_column, save_json
-from krw_report_runner import post_collection_krw_enabled, run_krw_report
+from krw_report_diagnostics import diagnostics_enabled, notify_krw_report
+from krw_report_runner import ReportOutcome, post_collection_krw_enabled, run_krw_report
 from live_performance_logger import (
     append_account_snapshots,
     append_trade_signals,
@@ -1828,7 +1832,10 @@ def main() -> None:
         final_items=final_items,
         entry_symbol_set=entry_symbol_set,
     )
-    collected = collect_broker_equity_snapshot_safely(run_id, run_date)
+    if post_collection_report and diagnostics_enabled():
+        collected = collect_broker_equity_snapshot(run_id, run_date)
+    else:
+        collected = collect_broker_equity_snapshot_safely(run_id, run_date)
     if post_collection_report:
         _run_post_collection_krw_report(run_id, run_date, collected)
 
@@ -1865,30 +1872,42 @@ def _run_performance_report_after_trade_alert() -> None:
         logger.warning("Performance report notification preparation failed (continuing main flow): %s", str(exc))
 
 
-def _run_post_collection_krw_report(run_id: str, run_date: str, collected: bool) -> None:
-    """Keep optional reporting and metrics delivery off the daily alert path."""
+def _run_post_collection_krw_report(run_id: str, run_date: str, collected: bool | CollectionOutcome) -> None:
+    """Keep optional reporting and notifications off the daily alert path."""
     try:
-        collection = "new" if collected else "unchanged" if broker_equity_collection_enabled() else "disabled"
-        result = run_krw_report(run_id, run_date, collection=collection)
+        if isinstance(collected, CollectionOutcome):
+            collection = collected
+            result = run_krw_report(run_id, run_date, collection=collection, diagnostics=True)
+        else:
+            collection = "new" if collected else "unchanged" if broker_equity_collection_enabled() else "disabled"
+            result = run_krw_report(run_id, run_date, collection=collection)
         logger.info("Scheduled KRW report: %s", json.dumps(result.status()))
-        if (
-            result.publication != "published" or not result.latest_published or result.validation != "validated"
-            or result.identity["freshness"] != "current_new"
-            or os.getenv("PERFORMANCE_REPORT_TELEGRAM_ENABLED", "false").strip().lower() != "true"
-        ):
-            return
-        report_url = os.getenv("PERFORMANCE_REPORT_URL", "").strip()
-        if not report_url:
-            return
-        summary_path = os.path.join(
-            os.getenv("PERFORMANCE_REPORT_OUTPUT_DIR", "outputs/performance"), "latest", "performance_summary.json",
-        )
-        with open(summary_path, encoding="utf-8") as stream:
-            published = json.load(stream)
-        if published.get("scheduled_report") == result.identity:
-            _send_daily_report(build_performance_summary_message(result.summary, report_url), optional_metrics=True)
+        try:
+            _send_post_collection_krw_metrics(result)
+        finally:
+            if isinstance(collected, CollectionOutcome):
+                notify_krw_report(result, collected)
     except Exception as exc:
         logger.warning("Scheduled KRW report or optional metrics delivery failed: %s", type(exc).__name__)
+
+
+def _send_post_collection_krw_metrics(result: ReportOutcome) -> None:
+    if (
+        result.publication != "published" or not result.latest_published or result.validation != "validated"
+        or result.identity["freshness"] != "current_new"
+        or os.getenv("PERFORMANCE_REPORT_TELEGRAM_ENABLED", "false").strip().lower() != "true"
+    ):
+        return
+    report_url = os.getenv("PERFORMANCE_REPORT_URL", "").strip()
+    if not report_url:
+        return
+    summary_path = os.path.join(
+        os.getenv("PERFORMANCE_REPORT_OUTPUT_DIR", "outputs/performance"), "latest", "performance_summary.json",
+    )
+    with open(summary_path, encoding="utf-8") as stream:
+        published = json.load(stream)
+    if published.get("scheduled_report") == result.identity:
+        _send_daily_report(build_performance_summary_message(result.summary, report_url), optional_metrics=True)
 
 
 def _load_performance_summary_if_enabled(report_generated: bool) -> str | None:

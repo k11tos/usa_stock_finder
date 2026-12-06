@@ -649,7 +649,7 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
     ledger = inputs.ledger
     twr, metrics = calculate_twr(daily, ledger, start_date=args.start_date, end_date=args.end_date,
                                  rejected_records=loaded.rejected_records,
-                                 calendar=inputs.calendar)
+                                 calendar=inputs.calendar, issues=getattr(args, "evidence_issues", None))
     twr.to_csv(output_dir / "twr_curve.csv", index=False)
     if daily.empty:
         loaded.warnings.append("No valid broker KRW observations found for the selected period.")
