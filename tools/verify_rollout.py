@@ -1,5 +1,6 @@
 """Read Docker inspect JSON from stdin; never start containers or read secrets."""
 
+import argparse
 import json
 import posixpath
 import sys
@@ -12,11 +13,31 @@ DEFAULTS = {
     "PERFORMANCE_REPORT_BENCHMARKS": "SPY,IWM",
     "PERFORMANCE_REPORT_PUBLISH_LATEST": "true",
     "PERFORMANCE_REPORT_HISTORY": "false",
+    "PERFORMANCE_REPORT_KRW_POST_COLLECTION": "false",
+    "PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED": "false",
     "PERFORMANCE_REPORT_TELEGRAM_ENABLED": "false",
 }
 # State/input/output trees only; never extend this from report configuration.
 # logs/log.json is the output of logging_config/logging_config.json.
 STATE_DIRECTORIES = ("/py_app/data", "/py_app/outputs", "/py_app/portfolio", "/py_app/logs")
+
+
+POST_COLLECTION = "PERFORMANCE_REPORT_KRW_POST_COLLECTION"
+DIAGNOSTICS = "PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED"
+ROLLOUT_ENV = {POST_COLLECTION, DIAGNOSTICS, "MPLCONFIGDIR"}
+TRUE = {"1", "true", "yes", "on"}
+BOOLEAN_FLAGS = {name for name in DEFAULTS if name.endswith(("_ENABLED", "_HISTORY", "_PUBLISH_LATEST"))}
+BOOLEAN_FLAGS.add(POST_COLLECTION)
+LIVE = "/py_app/data/live"
+PRIVATE_FILES = (
+    "broker_equity_snapshots.csv",
+    "krw_observation_calendar.csv",
+    "krw_observation_calendar.csv.lock",
+    "krw_external_flows.csv",
+    "krw_external_flows.csv.lock",
+    "krw_report_diagnostics.json",
+    "krw_report_diagnostics.json.lock",
+)
 
 
 def normalize_path(path: str) -> str:
@@ -38,11 +59,65 @@ def covering_mount(path: str, mounts: list[dict]) -> dict | None:
     return max(matches, key=lambda item: len(normalize_path(item["Destination"])), default=None)
 
 
-def review_container(container: dict) -> tuple[dict, list[str]]:
+def effective_env(container: dict) -> dict:
+    """Inspect Docker's effective configuration without emitting its values."""
+    pairs = [item.split("=", 1) for item in container["Config"].get("Env", [])]
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate environment entries")
+    return values
+
+
+def require_rollout_mounts(paths, output, mounts, flags, cache, errors):
+    """Require directory mounts for paths that need stable locks and atomic replacement."""
+    paths.extend([LIVE, *(f"{LIVE}/{name}" for name in PRIVATE_FILES),
+                  "/py_app/logs", "/py_app/logs/log.json", output + "/scheduled-report.lock"])
+    live_mount = covering_mount(LIVE, mounts)
+    if any(covering_mount(f"{LIVE}/{name}", mounts) != live_mount for name in PRIVATE_FILES):
+        errors.append("KRW inputs, sidecars and diagnostic state must share one durable directory mount.")
+    if any(within_directory(mount["Destination"], output)
+           and normalize_path(mount["Destination"]) != output for mount in mounts):
+        errors.append("Nested report mounts can prevent atomic report publication.")
+    if covering_mount("/py_app/logs/log.json", mounts) != covering_mount("/py_app/logs", mounts):
+        errors.append("The rotating log must share its writable directory mount.")
+    if any(within_directory(output, directory) or within_directory(directory, output)
+           for directory in ("/py_app/data", "/py_app/logs", "/py_app/portfolio")):
+        errors.append("Served report output must be separate from private runtime trees.")
+
+    if not cache:
+        if enabled(flags, POST_COLLECTION):
+            errors.append("Set and verify a writable MPLCONFIGDIR for post-collection reports.")
+        return
+    cache = normalize_path(posixpath.join("/py_app", cache))
+    if within_directory(cache, "/tmp") and cache != "/tmp":
+        mount = covering_mount(cache, mounts)
+        if mount and not mount.get("RW"):
+            errors.append("MPLCONFIGDIR is shadowed by a read-only mount.")
+    elif within_directory(cache, "/py_app/data") and not within_directory(cache, LIVE) and cache != "/py_app/data":
+        paths.append(cache)
+    else:
+        errors.append("MPLCONFIGDIR must be a dedicated directory under /tmp or private data.")
+    if within_directory(cache, output) or within_directory(output, cache):
+        errors.append("MPLCONFIGDIR must be separate from served report output.")
+
+
+def enabled(flags, name):
+    return flags[name].strip().lower() in TRUE
+
+
+def review_live_flags(flags, errors):
+    if not (flags["PERFORMANCE_REPORT_DATA_SOURCE"] == "broker_krw"
+            and enabled(flags, "PERFORMANCE_KRW_SNAPSHOT_ENABLED")
+            and enabled(flags, "PERFORMANCE_REPORT_ENABLED")
+            and enabled(flags, "PERFORMANCE_REPORT_PUBLISH_LATEST")):
+        errors.append("Already-live rollout requires KRW source, collection, generation and latest publication.")
+
+
+def review_container(container: dict, *, already_live: bool = False) -> tuple[dict, list[str]]:
     """Return only non-secret rollout facts and fail-closed persistence checks."""
     errors = []
     config = container["Config"]
-    env = dict(item.split("=", 1) for item in config.get("Env", []) if "=" in item)
+    env = effective_env(container)
     flags = {name: env.get(name, default) for name, default in DEFAULTS.items()}
     mounts = container.get("Mounts", [])
     working_dir = config.get("WorkingDir", "")
@@ -57,18 +132,34 @@ def review_container(container: dict) -> tuple[dict, list[str]]:
         errors.append("Expected restart policy no for the scheduled one-shot container.")
     if flags["PERFORMANCE_REPORT_DATA_SOURCE"] not in {"legacy_usd", "broker_krw"}:
         errors.append("Unsupported performance data source.")
-    for name, value in flags.items():
-        if name.endswith(("_ENABLED", "_HISTORY", "_PUBLISH_LATEST")):
-            accepted = {"true", "false"} if name == "PERFORMANCE_REPORT_TELEGRAM_ENABLED" else {
-                "1", "true", "yes", "on", "0", "false", "no", "off",
-            }
-            if value.strip().lower() not in accepted:
-                errors.append(f"Unrecognized boolean configuration: {name}")
+    for name in sorted(BOOLEAN_FLAGS):
+        accepted = {"true", "false"} if name == "PERFORMANCE_REPORT_TELEGRAM_ENABLED" else (
+            TRUE | {"0", "false", "no", "off"}
+        )
+        if flags[name].strip().lower() not in accepted:
+            errors.append(f"Unrecognized boolean configuration: {name}")
+    if enabled(flags, POST_COLLECTION) and (
+        flags["PERFORMANCE_REPORT_DATA_SOURCE"] != "broker_krw"
+        or not all(enabled(flags, key) for key in ("PERFORMANCE_KRW_SNAPSHOT_ENABLED", "PERFORMANCE_REPORT_ENABLED"))
+    ):
+        errors.append("Post-collection reporting requires KRW source, collection and report generation.")
+    if enabled(flags, DIAGNOSTICS) and not enabled(flags, POST_COLLECTION):
+        errors.append("KRW diagnostics require post-collection reporting.")
     output = normalize_path(posixpath.join("/py_app", flags["PERFORMANCE_REPORT_OUTPUT_DIR"]))
     if within_directory(output, "/py_app/data"):
         errors.append("Report output must be separate from live input data.")
     paths = ["/py_app/data", "/py_app/data/live/broker_equity_snapshots.csv",
              "/py_app/data/live/krw_external_flows.csv", output]
+    cache = env.get("MPLCONFIGDIR")
+    if already_live:
+        review_live_flags(flags, errors)
+        if config.get("Entrypoint") != ["python"] or config.get("Cmd") != ["./main.py"]:
+            errors.append("Expected image entrypoint python and one-shot command ./main.py.")
+        if cache and covering_mount(normalize_path(posixpath.join("/py_app", cache)), mounts) is None:
+            if container.get("HostConfig", {}).get("ReadonlyRootfs"):
+                errors.append("MPLCONFIGDIR needs writable storage with a read-only root filesystem.")
+    if already_live or enabled(flags, POST_COLLECTION):
+        require_rollout_mounts(paths, output, mounts, flags, cache, errors)
     persistence = {}
     for path in paths:
         mount = covering_mount(path, mounts)
@@ -88,19 +179,66 @@ def review_container(container: dict) -> tuple[dict, list[str]]:
         errors.append("Candidate input requires the existing portfolio mount; it is excluded from the image.")
     return {
         "state": state["Status"], "exit_code": state["ExitCode"],
-        "image_id": container["Image"], "flags": flags, "persistence": persistence,
+        "image_id": container["Image"], "flags": {**flags, "MPLCONFIGDIR": cache},
+        "persistence": persistence,
     }, errors
 
 
-def main() -> int:
-    """Consume `docker inspect stock` without exposing its credential fields."""
+def compare_recreation(before: dict, after: dict, image_id: str) -> list[str]:
+    """Check immutable image, runtime equivalence and zero execution."""
+    errors = []
+    state = after["State"]
+    if (state["Status"] != "created" or state.get("Running") or state["ExitCode"] != 0
+            or state.get("StartedAt") != "0001-01-01T00:00:00Z"
+            or after.get("RestartCount") != 0 or after["Id"] == before["Id"]):
+        errors.append("Expected a new, never-started container.")
+    if after["Image"] != image_id:
+        errors.append("Recreated container does not use the expected local image ID.")
+    old_env, new_env = (effective_env(item) for item in (before, after))
+    if any(old_env.get(key) != new_env.get(key) for key in (old_env.keys() | new_env.keys()) - ROLLOUT_ENV):
+        errors.append("Effective environment changed outside the three reviewed Stage F settings.")
+    for field in ("Entrypoint", "Cmd", "WorkingDir", "User", "Healthcheck"):
+        if before["Config"].get(field) != after["Config"].get(field):
+            errors.append(f"Container configuration changed: {field}.")
+    for field in ("ReadonlyRootfs", "GroupAdd", "NetworkMode", "UsernsMode"):
+        if before["HostConfig"].get(field) != after["HostConfig"].get(field):
+            errors.append(f"Container runtime setting changed: {field}.")
+    if sorted(before["Mounts"], key=lambda m: m["Destination"]) != sorted(
+        after["Mounts"], key=lambda m: m["Destination"]
+    ):
+        errors.append("Mount configuration changed.")
+    for label in ("project", "service", "working_dir"):
+        key = "com.docker.compose." + ("project." if label == "working_dir" else "") + label
+        if (not before["Config"].get("Labels", {}).get(key)
+                or before["Config"]["Labels"][key] != after["Config"].get("Labels", {}).get(key)):
+            errors.append(f"Missing or changed Compose {label} label.")
+    return errors
+
+
+def single_container(containers):
+    if not isinstance(containers, list) or len(containers) != 1 or not isinstance(containers[0], dict):
+        raise ValueError("Expected one container")
+    return containers[0]
+
+
+def main(argv=None) -> int:
+    """Consume Docker inspect JSON without exposing its credential fields."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--already-live", action="store_true", help="Apply Stage F KRW readiness checks")
+    parser.add_argument("--before", help="Private Docker inspect JSON from before recreation")
+    parser.add_argument("--image-id", help="Expected full local image ID after recreation")
+    args = parser.parse_args(argv)
+    if bool(args.before) != bool(args.image_id) or (args.before and not args.already_live):
+        parser.error("--before and --image-id require each other and --already-live")
     try:
-        containers = json.load(sys.stdin)
-        if not isinstance(containers, list) or len(containers) != 1:
-            raise ValueError("Expected one container")
-        facts, errors = review_container(containers[0])
-    except (KeyError, TypeError, ValueError):
-        print("Invalid Docker inspect input", file=sys.stderr)
+        current = single_container(json.load(sys.stdin))
+        facts, errors = review_container(current, already_live=args.already_live)
+        if args.before:
+            with open(args.before, encoding="utf-8") as handle:
+                previous = single_container(json.load(handle))
+            errors.extend(compare_recreation(previous, current, args.image_id))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        print("Invalid or unreadable Docker inspect input", file=sys.stderr)
         return 1
     print(json.dumps({**facts, "errors": errors}, indent=2))
     return int(bool(errors))

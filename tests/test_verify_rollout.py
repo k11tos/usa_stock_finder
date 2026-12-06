@@ -188,7 +188,7 @@ def test_rejected_mount_cli_is_read_only_and_sanitized(destination, monkeypatch,
     value["Mounts"].append({"Destination": destination, "Type": "bind", "RW": False})
     original = deepcopy(value)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps([value])))
-    assert main() == 1
+    assert main([]) == 1
     assert value == original
     captured = capsys.readouterr()
     assert "private" not in captured.out + captured.err
@@ -201,9 +201,114 @@ def test_cli_read_only_and_sanitized(monkeypatch, capsys):
     value = container()
     original = deepcopy(value)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps([value])))
-    assert main() == 0
+    assert main([]) == 0
     assert value == original
     assert "private" not in capsys.readouterr().out
     monkeypatch.setattr("sys.stdin", io.StringIO('{"private": "bad input"}'))
-    assert main() == 1
+    assert main([]) == 1
     assert "private" not in capsys.readouterr().err
+
+
+def live_container():
+    value = container()
+    value.update(Id="original", RestartCount=0)
+    value["Config"].update(Entrypoint=["python"], Cmd=["./main.py"], User="1000",
+                           Labels={"com.docker.compose.project": "example",
+                                   "com.docker.compose.service": "stock",
+                                   "com.docker.compose.project.working_dir": "/example"})
+    value["Config"]["Env"] += [
+        "PERFORMANCE_KRW_SNAPSHOT_ENABLED=true", "PERFORMANCE_REPORT_ENABLED=true",
+        "PERFORMANCE_REPORT_DATA_SOURCE=broker_krw",
+    ]
+    value["Mounts"].append({"Destination": "/py_app/logs", "Type": "bind", "RW": True})
+    return value
+
+
+def test_already_live_baseline_and_post_collection():
+    value = live_container()
+    facts, errors = review_container(value, already_live=True)
+    assert not errors
+    assert facts["flags"]["PERFORMANCE_REPORT_KRW_POST_COLLECTION"] == "false"
+    assert facts["flags"]["PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED"] == "false"
+
+    value["Config"]["Env"] += ["PERFORMANCE_REPORT_KRW_POST_COLLECTION= YES ",
+                               "PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED=on",
+                               "MPLCONFIGDIR=/tmp/matplotlib"]
+    facts, errors = review_container(value, already_live=True)
+    assert not errors
+    assert facts["flags"]["MPLCONFIGDIR"] == "/tmp/matplotlib"
+    assert facts["persistence"]["/py_app/data/live/krw_report_diagnostics.json.lock"]["persistent_writable"]
+
+
+@pytest.mark.parametrize("env,error", [
+    (["PERFORMANCE_REPORT_KRW_POST_COLLECTION=true"], "MPLCONFIGDIR"),
+    (["PERFORMANCE_REPORT_KRW_POST_COLLECTION=typo"], "Unrecognized boolean"),
+    (["PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED=true"], "require post-collection"),
+    (["MPLCONFIGDIR=/py_app/outputs/performance/mpl"], "separate from served report"),
+    (["PERFORMANCE_REPORT_OUTPUT_DIR=/py_app/data"], "separate from private"),
+])
+def test_live_flag_and_private_path_checks(env, error):
+    value = live_container()
+    value["Config"]["Env"] += env
+    assert any(error in message for message in review_container(value, already_live=True)[1])
+
+
+@pytest.mark.parametrize("path,error", [
+    ("/py_app/data/live/krw_observation_calendar.csv", "one durable directory"),
+    ("/py_app/data/live/krw_external_flows.csv.lock", "one durable directory"),
+    ("/py_app/data/live/krw_report_diagnostics.json", "one durable directory"),
+    ("/py_app/outputs/performance/latest", "atomic report publication"),
+    ("/py_app/logs/log.json", "rotating log"),
+    ("/tmp/matplotlib", "read-only mount"),
+])
+def test_live_mount_shadowing(path, error):
+    value = live_container()
+    value["Config"]["Env"].append("MPLCONFIGDIR=/tmp/matplotlib")
+    value["Mounts"].append({"Destination": path, "Type": "bind", "RW": path != "/tmp/matplotlib"})
+    assert any(error in message for message in review_container(value, already_live=True)[1])
+
+
+@pytest.mark.parametrize("change,error", [
+    ("env", "Effective environment changed"),
+    ("image", "expected local image ID"),
+    ("cmd", "configuration changed: Cmd"),
+    ("user", "configuration changed: User"),
+    ("mount", "Mount configuration changed"),
+    ("started", "never-started"),
+    ("project", "Compose project label"),
+])
+def test_no_start_verification_compares_without_disclosing_values(change, error, tmp_path, monkeypatch, capsys):
+    import io
+
+    before = live_container()
+    after = deepcopy(before)
+    after.update(Id="recreated", Image="sha256:reviewed")
+    after["State"].update(Status="created", StartedAt="0001-01-01T00:00:00Z")
+    after["Config"]["Env"].append("MPLCONFIGDIR=/tmp/matplotlib")
+    after["Mounts"].reverse()
+    backup = tmp_path / "inspect.json"
+    backup.write_text(json.dumps([before]), encoding="utf-8")
+    arguments = ["--already-live", "--before", str(backup), "--image-id", "sha256:reviewed"]
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps([after])))
+    assert main(arguments) == 0
+    capsys.readouterr()
+
+    if change == "env":
+        after["Config"]["Env"].append("UNREVIEWED_SETTING=private-changed")
+    elif change == "image":
+        after["Image"] = "sha256:unexpected"
+    elif change == "cmd":
+        after["Config"]["Cmd"] = ["./elsewhere.py"]
+    elif change == "user":
+        after["Config"]["User"] = "1001"
+    elif change == "mount":
+        after["Mounts"][0]["Source"] = "/reviewed-other-location"
+    elif change == "started":
+        after["State"]["StartedAt"] = "2026-12-04T00:00:00Z"
+    else:
+        after["Config"]["Labels"]["com.docker.compose.project"] = "other"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps([after])))
+    assert main(arguments) == 1
+    result = capsys.readouterr().out
+    assert error in result
+    assert "private" not in result
