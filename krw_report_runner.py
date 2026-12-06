@@ -27,7 +27,7 @@ FRESHNESS_MESSAGES = {
     "missing": "The expected run has no persisted broker observation.",
     "rejected": "The expected observation or broker snapshot file failed validation.",
     "ambiguous": "Broker observations tie on fetch time within the report period.",
-    "stale": "The expected observation is older than the latest observation or the freshness limit.",
+    "stale": "The observation predates the expected run, a later KST observation, or the freshness window.",
     "superseded": "A different observation was selected for the expected KST date.",
     "collector_disabled": "Scheduled broker equity collection is disabled.",
     "inputs_changed": "A report input changed during generation. Retry with the same expected run and date.",
