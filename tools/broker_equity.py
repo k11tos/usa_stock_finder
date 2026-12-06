@@ -43,6 +43,7 @@ class BrokerEquityData:
     warnings: list[str]
     original_csv_bytes: bytes | None = None
     rejected_records: bool = False
+    ambiguous_selection: bool = False
 
 
 def _validate_record(row: dict, as_of: datetime) -> pd.Timestamp:
@@ -121,13 +122,20 @@ def load_broker_equity(start_date: str | None = None, end_date: str | None = Non
         with BROKER_EQUITY_PATH.open("rb") as file_obj:
             # The first writer may have created an empty file while holding LOCK_EX.
             fcntl.flock(file_obj, fcntl.LOCK_SH)
-            result.original_csv_bytes = file_obj.read()
+            content = file_obj.read()
     except FileNotFoundError:
         result.warnings.append("Broker KRW snapshot CSV is missing or empty; no fallback source used.")
         return result
     except OSError:
         result.warnings.append("Broker KRW snapshot CSV is unavailable or unreadable; no fallback source used.")
         return result
+    return parse_broker_equity(content, start_date, end_date, as_of=as_of)
+
+
+def parse_broker_equity(content: bytes, start_date: str | None = None, end_date: str | None = None,
+                        *, as_of: datetime | None = None) -> BrokerEquityData:
+    """Validate and select observations from a consistent snapshot of the CSV."""
+    result = BrokerEquityData(pd.DataFrame(columns=HEADERS), "", [], original_csv_bytes=content)
     if not result.original_csv_bytes:
         result.warnings.append("Broker KRW snapshot CSV is missing or empty; no fallback source used.")
         return result
@@ -192,6 +200,7 @@ def load_broker_equity(start_date: str | None = None, end_date: str | None = Non
         result.warnings.append(f"{pd.Timestamp(observed_date):%Y-%m-%d}: duplicate observation date; "
                                "selected latest valid run by KST fetch timestamp.")
     if frame.duplicated(["run_date", "_fetched"]).any():
+        result.ambiguous_selection = True
         result.warnings.append("Duplicate fetch timestamps; run ID used as deterministic tie-break.")
     result.daily = (frame.sort_values(["run_date", "_fetched", "run_id"])
                     .drop_duplicates("run_date", keep="last").drop(columns="_fetched").reset_index(drop=True))

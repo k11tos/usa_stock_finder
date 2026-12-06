@@ -29,7 +29,8 @@ Read `data/live/krw_external_flows.csv` (override with `--krw-external-flows`).
 This manually reconciled CSV is separate from legacy `cash_flows.csv`; no
 automatic import, reclassification, currency conversion or inference occurs.
 The legacy USD/Modified Dietz implementation and its original semantics remain.
-No live ledger or attestations are created by this implementation.
+Use the [offline review updater](krw_external_flow_maintenance.md) to plan and
+append operator-attested evidence to an explicitly chosen ledger.
 
 Exact CSV header:
 

@@ -153,7 +153,8 @@ def _parse_row(raw: dict) -> dict:
     return row
 
 
-def load_external_flow_ledger(path: str | Path = DEFAULT_KRW_FLOWS) -> ExternalFlowLedger:
+def load_external_flow_ledger(path: str | Path = DEFAULT_KRW_FLOWS, *,
+                              allow_empty: bool = False) -> ExternalFlowLedger:
     """Fail closed on malformed evidence; an absent event is never a zero assertion."""
     result = ExternalFlowLedger()
     try:
@@ -183,7 +184,7 @@ def load_external_flow_ledger(path: str | Path = DEFAULT_KRW_FLOWS) -> ExternalF
             "KRW external-flow ledger missing, unreadable or invalid; flow history is unknown. "
             "Verify schema, unique IDs, nonoverlapping intervals, KRW amounts, evidence and timing.",
         ])
-    if not result.intervals:
+    if not result.intervals and not allow_empty:
         result.warnings.append("KRW external-flow ledger is empty; flow history is unknown.")
     return result
 
