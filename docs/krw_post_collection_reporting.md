@@ -182,7 +182,7 @@ the on-disk state before retrying.
 
 ### Stage F checks
 
-Use the [production rollout runbook](production_rollout.md) to verify the
+Use the [Stage F KRW rollout runbook](krw_rollout_readiness.md) to verify the
 pinned image, effective settings, mount sources, ownership and rollback
 before changing any flags. Include `MPLCONFIGDIR` in the verification and
 ensure the service user has a writable cache location such as

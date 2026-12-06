@@ -87,3 +87,30 @@ jobs:
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Load the native runtime image for integration
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          tags: stock-readiness:ci
+          load: true
+          push: false
+
+      - name: Set up Python for the test harness
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Exercise KRW readiness in the runtime image without network
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/krw-test-deps" 'pytest>=9.2.0'
+          docker run --rm --network none --read-only --tmpfs /tmp:exec \
+            --mount "type=bind,src=$RUNNER_TEMP/krw-test-deps,dst=/test-deps,readonly" \
+            -e PYTHONPATH=/test-deps -e MPLCONFIGDIR=/tmp/matplotlib \
+            stock-readiness:ci -B -m pytest -q -p no:cacheprovider \
+            tests/test_krw_rollout_integration.py tests/test_verify_rollout.py \
+            tests/test_krw_report_runner.py tests/test_krw_report_diagnostics.py \
+            tests/test_update_krw_external_flows.py tests/test_update_krw_observation_calendar.py \
+            tests/test_broker_equity_report.py

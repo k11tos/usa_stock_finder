@@ -1,5 +1,8 @@
 # Stage 6: Docker production rollout and verification
 
+For an already-live KRW deployment upgrading to post-collection reporting and
+diagnostics, use the [Stage F KRW rollout](krw_rollout_readiness.md).
+
 Prerequisites: Stages 1–5 merged as PRs #164–#168, through `99a2120`.
 This stage changes packaging, deployment safety and operational documentation.
 Candidate selection, buy/sell decisions, allocation, share quantities, order
@@ -291,12 +294,12 @@ taxes within the boundary are internal, not automatically external flows.
 
 Require exact selected fetch timestamps, correct KRW signs and boundary ordering.
 Unknown/pending/incomplete coverage or any intraday/untimed flow means N/A.
-Maintain the new ledger with an exclusive lock or atomic replacement only after
-review; back it up first. No sample attestation in this repo is production evidence.
-Multiple intraday valuations are not supported. Consecutive **calendar** dates
-are required; weekends and other gaps break full-period TWR. Do not create
-synthetic snapshots to fill gaps. You may explicitly select a genuinely covered
-period with CLI dates, but label the period accurately.
+Maintain the ledger with the [reviewed batch procedure](krw_external_flow_maintenance.md),
+which locks and atomically replaces the target after explicit review.
+The reviewed KST calendar governs coverage. Closed weekends or reviewed
+exceptions can span adjacent observations. A scheduled observation or
+required calendar row that is missing breaks full-period TWR. Select a
+genuinely covered range if needed and label the period accurately.
 
 ## 5. Generate a preview, then enable KRW reporting
 
@@ -372,15 +375,15 @@ Review HTML on phone/desktop through the **existing private static server**:
 - Check raw equity, TWR, drawdown, excess and volatility PNGs, warning text,
   periods, currency and links in current, `latest/`, and the selected history
   run. Ensure the served URL points to this volume's `latest/`, not an old tree.
-- The daily report is generated **before** the final broker collection. The
-  report can therefore end at the prior snapshot; allow this documented lag.
-  A fresh post-collection preview is possible with report-only execution. Do
-  not reorder the daily workflow in Stage 6.
+- In pre-collection mode the daily report can end at the prior snapshot.
+  With the opt-in post-collection route, check the current persisted identity
+  or the dated N/A outcome from the [Stage F rollout](krw_rollout_readiness.md).
 - Observe the next ordinary daily Telegram recommendation/sell alert: expected
   candidates, reasons and quantities remain present. The optional performance
   summary requires successful validated report generation, its flag and URL.
-  With actionable trade lines the existing alert goes first and performance is
-  a follow-up; without trade lines the existing combined path remains. Optional
+  In pre-collection mode, the combined no-trade message can contain metrics.
+  In post-collection mode, the daily message goes first and metrics arrive
+  separately when eligible. Optional
   report/API failures must not suppress actionable alerts. Logs alone do not
   prove delivery: check the existing destination privately without sending a
   test message. No Telegram send is required by these verification commands.
