@@ -492,3 +492,119 @@ def test_oversized_reports_are_split_without_losing_trade_details(monkeypatch, b
     assert len(chunks) > 1
     assert all(0 < len(chunk.encode("utf-16-le")) // 2 <= 4096 for chunk in chunks)
     assert "".join(chunks) == message
+
+
+@pytest.mark.parametrize("has_trades", [True, False])
+@pytest.mark.parametrize("mode", ["validated", "diagnostic", "wrong_identity", "delivery_failure"])
+def test_opt_in_daily_delivery_collection_and_krw_report_order(daily_run, monkeypatch, mode, has_trades):
+    from telegram.error import TelegramError
+    from krw_report_runner import ReportOutcome
+
+    if not has_trades:
+        finder, _, _, _, stages = daily_run["prepare"].return_value
+        daily_run["prepare"].return_value = finder, [], [], set(), stages
+        daily_run["shares"].clear()
+        daily_run["decisions"].clear()
+    monkeypatch.setenv("PERFORMANCE_REPORT_KRW_POST_COLLECTION", "true")
+    monkeypatch.setenv("PERFORMANCE_REPORT_DATA_SOURCE", "broker_krw")
+    identity = {"freshness": "current_new", "run_id": "test-run", "observation_date": "2026-08-26"}
+
+    def collect(run_id, run_date):
+        assert (run_id, run_date) == ("test-run", "2026-08-26")
+        assert "전략 성과" not in sent_message(daily_run)
+        daily_run["builder"].assert_not_called()
+        return True
+
+    collect_mock = MagicMock(side_effect=collect)
+    monkeypatch.setattr(main, "collect_broker_equity_snapshot_safely", collect_mock)
+
+    def report_krw(run_id, run_date, *, collection):
+        collect_mock.assert_called_once_with(run_id, run_date)
+        assert collection == "new"
+        assert "전략 성과" not in sent_message(daily_run)
+        published_summary = daily_run["summary_path"].parent / "latest/performance_summary.json"
+        published_summary.parent.mkdir(parents=True)
+        published_summary.write_text(json.dumps({
+            **SUMMARY, "scheduled_report": {} if mode == "wrong_identity" else identity,
+        }), encoding="utf-8")
+        if mode == "delivery_failure":
+            daily_run["bot"].sendMessage.side_effect = TelegramError("private metrics payload")
+        return ReportOutcome(
+            identity, generation="generated", validation="diagnostic" if mode == "diagnostic" else "validated",
+            publication="published", latest_published=True, summary=SUMMARY,
+        )
+
+    report_mock = MagicMock(side_effect=report_krw)
+    monkeypatch.setattr(main, "run_krw_report", report_mock)
+    main.main()
+    report_mock.assert_called_once_with("test-run", "2026-08-26", collection="new")
+    messages = sent_messages(daily_run)
+    assert sum(message.startswith("usa_stock_finder 일일 리포트") for message in messages) == 1
+    assert len(messages) == (2 if mode in {"validated", "delivery_failure"} else 1)
+    if len(messages) == 2:
+        assert "전략 성과" in messages[1] and "최종 매수 후보" not in messages[1]
+
+
+def test_opt_in_daily_delivery_failure_preserves_early_exit(daily_run, monkeypatch):
+    from telegram.error import TelegramError
+
+    monkeypatch.setenv("PERFORMANCE_REPORT_KRW_POST_COLLECTION", "true")
+    monkeypatch.setenv("PERFORMANCE_REPORT_DATA_SOURCE", "broker_krw")
+    daily_run["bot"].sendMessage.side_effect = TelegramError("daily delivery failed")
+    collect = MagicMock()
+    report_krw = MagicMock()
+    monkeypatch.setattr(main, "collect_broker_equity_snapshot_safely", collect)
+    monkeypatch.setattr(main, "run_krw_report", report_krw)
+    with pytest.raises(TelegramError):
+        main.main()
+    daily_run["bot"].sendMessage.assert_awaited_once()
+    collect.assert_not_called()
+    report_krw.assert_not_called()
+
+
+def test_opt_in_main_reports_the_observation_persisted_by_its_collector(daily_run, monkeypatch):
+    from pathlib import Path
+
+    import krw_report_runner
+    from tests.test_broker_equity_report import record, write_records
+    from tests.test_krw_report_runner import CLOSE, DAY, OPEN, RUN, FixedTime
+    from tests.test_krw_twr import attestation, write_csv, write_test_calendar
+    from tools.krw_twr import FLOW_HEADERS
+
+    monkeypatch.setattr(krw_report_runner, "datetime", FixedTime)
+    monkeypatch.setattr(main, "generate_run_metadata", lambda: (RUN, DAY))
+    monkeypatch.setenv("PERFORMANCE_REPORT_KRW_POST_COLLECTION", "true")
+    monkeypatch.setenv("PERFORMANCE_REPORT_DATA_SOURCE", "broker_krw")
+    monkeypatch.setenv("PERFORMANCE_KRW_SNAPSHOT_ENABLED", "true")
+    monkeypatch.setattr(krw_report_runner, "_env_list", lambda *_args: [])
+
+    data = Path("data/live")
+    data.mkdir(parents=True)
+    write_records(data / "broker_equity_snapshots.csv", [dict(record(), fetched_at_kst=OPEN)])
+    write_csv(data / "krw_external_flows.csv", FLOW_HEADERS, [attestation(interval_start=OPEN, interval_end=CLOSE)])
+    write_test_calendar(data / "krw_observation_calendar.csv", {1, 2})
+
+    def fetch_current():
+        assert_trade_details(sent_message(daily_run))
+        daily_run["builder"].assert_not_called()
+        return {**EQUITY, "fetched_at_kst": CLOSE, "total_asset_krw": 1050000.0}
+
+    fetch = MagicMock(side_effect=fetch_current)
+    monkeypatch.setattr(equity_runner, "fetch_overseas_portfolio_equity", fetch)
+    main.main()
+    fetch.assert_called_once_with()
+    summary = json.loads(daily_run["summary_path"].read_text(encoding="utf-8"))
+    assert summary["scheduled_report"]["freshness"] == "current_new"
+    assert summary["scheduled_report"]["fetched_at_kst"] == CLOSE
+    assert summary["end_date"] == DAY
+    assert summary["cumulative_return_pct"] == pytest.approx(5)
+    assert "투자 수익률 (TWR): +5.00%" in sent_messages(daily_run)[1]
+
+    # An already persisted run is still reportable, with no second broker fetch
+    # or repeated optional metrics. The daily digest is sent once per execution.
+    daily_run["bot"].sendMessage.reset_mock()
+    main.main()
+    fetch.assert_called_once_with()
+    summary = json.loads(daily_run["summary_path"].read_text(encoding="utf-8"))
+    assert summary["scheduled_report"]["freshness"] == "current_persisted"
+    assert_trade_details(sent_message(daily_run))

@@ -4,6 +4,7 @@ import fcntl
 import os
 import stat
 from contextlib import contextmanager
+from tempfile import NamedTemporaryFile
 
 READ_FLAGS = os.O_NONBLOCK | os.O_NOFOLLOW
 
@@ -18,6 +19,30 @@ def writer_lock(path, label):
             raise ValueError(f"{label} sidecar must be a regular, privately writable file.")
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+
+
+@contextmanager
+def read_locked(path, label, *, optional=False):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | READ_FLAGS)
+    except FileNotFoundError:
+        if not optional:
+            raise
+        yield None, None
+        return
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"{label} must be a regular file with a single link.")
+        fcntl.flock(handle, fcntl.LOCK_SH)
+        yield handle.read(), info
+
+
+def validated_copy(content, loader, **kwargs):
+    with NamedTemporaryFile() as staged:
+        staged.write(content)
+        staged.flush()
+        return loader(staged.name, **kwargs)
 
 
 def replace_csv(staged, path, previous, label):

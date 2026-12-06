@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
@@ -18,20 +19,27 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # pylint: disable=wrong-import-position,ungrouped-imports
 
 if __package__:
-    from .broker_equity import load_broker_equity
+    from .broker_equity import BrokerEquityData, load_broker_equity
     from .krw_benchmarks import compare_benchmarks
-    from .krw_twr import (DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS, calculate_twr,
+    from .krw_twr import (DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS, ExternalFlowLedger,
+                          ObservationCalendar, calculate_twr,
                           interval_volatility, load_external_flow_ledger, load_observation_calendar)
 else:  # Support the existing `python tools/performance_report.py` entry point.
-    from broker_equity import load_broker_equity
+    from broker_equity import BrokerEquityData, load_broker_equity
     from krw_benchmarks import compare_benchmarks
-    from krw_twr import (DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS, calculate_twr,
+    from krw_twr import (DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS, ExternalFlowLedger,
+                         ObservationCalendar, calculate_twr,
                          interval_volatility, load_external_flow_ledger, load_observation_calendar)
 
 PERFORMANCE_DATA_SOURCES = ("legacy_usd", "broker_krw")
 RETURN_CHARTS = ("cumulative_return.png", "drawdown.png", "excess_return.png")
 RAW_KRW_CHART = "raw_equity_krw.png"
 VOLATILITY_CHART = "twr_volatility.png"
+REPORT_CHARTS = (*RETURN_CHARTS, RAW_KRW_CHART, VOLATILITY_CHART)
+REPORT_FILES = (
+    "index.html", "performance_report.md", "performance_summary.json", "equity_curve.csv",
+    "benchmark_comparison.csv", "broker_equity_observations.csv", "twr_curve.csv", "benchmark_curve.csv",
+)
 KRW_RETURN_CAVEAT = (
     "Raw equity changes are not investment returns. TWR requires verified complete external flows "
     "and boundary timing. Missing coverage or intraday flows produce N/A. "
@@ -127,23 +135,13 @@ def _write_html_report(output_dir: Path, summary: dict[str, object], benchmarks:
 
 def _copy_report_bundle(source_dir: Path, destination_dir: Path) -> None:
     destination_dir.mkdir(parents=True, exist_ok=True)
-    files = [
-        "index.html",
-        "performance_report.md",
-        "performance_summary.json",
-        "equity_curve.csv",
-        "benchmark_comparison.csv",
-        "broker_equity_observations.csv",
-        "twr_curve.csv",
-        "benchmark_curve.csv",
-    ]
-    for name in files:
+    for name in REPORT_FILES:
         src = source_dir / name
         if src.exists():
             shutil.copy2(src, destination_dir / name)
         else:
             (destination_dir / name).unlink(missing_ok=True)
-    for chart in [*RETURN_CHARTS, RAW_KRW_CHART, VOLATILITY_CHART]:
+    for chart in REPORT_CHARTS:
         src = source_dir / "charts" / chart
         dst = destination_dir / "charts" / chart
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -627,14 +625,31 @@ def _write_krw_charts(daily: pd.DataFrame, twr: pd.DataFrame, benchmark_index: p
     return [(name, title) for name, _, title, _ in charts]
 
 
+@dataclass
+class KrwReportInputs:
+    """Inputs resolved together by the scheduled reporting path."""
+
+    observations: BrokerEquityData
+    ledger: ExternalFlowLedger
+    calendar: ObservationCalendar
+
+
+def _load_krw_report_inputs(args: argparse.Namespace) -> KrwReportInputs:
+    return KrwReportInputs(
+        load_broker_equity(args.start_date, args.end_date),
+        load_external_flow_ledger(getattr(args, "krw_external_flows", DEFAULT_KRW_FLOWS)),
+        load_observation_calendar(getattr(args, "krw_observation_calendar", DEFAULT_OBSERVATION_CALENDAR)),
+    )
+
+
 def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool:
-    loaded = load_broker_equity(args.start_date, args.end_date)
+    inputs = getattr(args, "krw_inputs", None) or _load_krw_report_inputs(args)
+    loaded = inputs.observations
     daily = loaded.daily
-    ledger = load_external_flow_ledger(getattr(args, "krw_external_flows", DEFAULT_KRW_FLOWS))
+    ledger = inputs.ledger
     twr, metrics = calculate_twr(daily, ledger, start_date=args.start_date, end_date=args.end_date,
                                  rejected_records=loaded.rejected_records,
-                                 calendar=load_observation_calendar(getattr(
-                                     args, "krw_observation_calendar", DEFAULT_OBSERVATION_CALENDAR)))
+                                 calendar=inputs.calendar)
     twr.to_csv(output_dir / "twr_curve.csv", index=False)
     if daily.empty:
         loaded.warnings.append("No valid broker KRW observations found for the selected period.")
@@ -677,6 +692,9 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
     )
     summary["requested_start_date"] = args.start_date
     summary["requested_end_date"] = args.end_date
+    identity = getattr(args, "scheduled_report", None)
+    if identity is not None:
+        summary["scheduled_report"] = identity
     summary["report_status"] = (
         ("validated_with_warnings" if summary["data_quality_warnings"] else "validated")
         if summary["returns_validated"] else "invalid"
@@ -716,6 +734,11 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
         f"Timing: {summary['timing_convention']}",
         "CAGR: N/A",
     ]
+    if identity is not None:
+        metric_lines.insert(0, f"Expected KST observation: {identity['observation_date']} "
+                               f"(run {identity['run_id']}, {identity['freshness']})")
+        metric_lines.insert(1, f"Selected KST timestamp: {identity['fetched_at_kst']}")
+        metric_lines.insert(2, f"Report ID: {identity['report_id']}")
     for symbol in args.benchmarks:
         excess = summary[f"excess_return_vs_{symbol}"]
         metric_lines.extend([

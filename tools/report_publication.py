@@ -1,0 +1,77 @@
+"""Publish staged scheduled reports to the existing Linux report directories."""
+
+import ctypes
+import os
+import shutil
+import stat
+from pathlib import Path
+
+from tools.performance_report import REPORT_CHARTS, REPORT_FILES
+
+AT_FDCWD = -100
+RENAME_EXCHANGE = 2
+
+
+def _install_directory(staged: Path, target: Path) -> None:
+    """Keep an existing directory continuously available during replacement."""
+    try:
+        previous = target.lstat()
+    except FileNotFoundError:
+        staged.rename(target)
+        return
+    if not stat.S_ISDIR(previous.st_mode):
+        raise ValueError("Report destination must be a real directory.")
+    # Preserve the existing access boundary when taking over a legacy latest.
+    incoming = staged.stat()
+    if (previous.st_uid, previous.st_gid) != (incoming.st_uid, incoming.st_gid):
+        os.chown(staged, previous.st_uid, previous.st_gid)
+    staged.chmod(stat.S_IMODE(previous.st_mode))
+    exchange = ctypes.CDLL(None, use_errno=True).renameat2
+    exchange.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    exchange.restype = ctypes.c_int
+    if exchange(AT_FDCWD, os.fsencode(staged), AT_FDCWD, os.fsencode(target), RENAME_EXCHANGE):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _replace_root(staged: Path, output: Path, observation_date: str) -> None:
+    # The output root can itself be a bind mount. Withdraw its compatibility
+    # index/summary during the per-file update so they cannot claim success.
+    pending = staged.parent / "pending.html"
+    pending.write_text(
+        '<!doctype html><meta charset="utf-8"><title>KRW report publication</title>'
+        f'<p>KRW report for {observation_date} KST is being published. Performance: N/A.</p>',
+        encoding="utf-8",
+    )
+    pending.replace(output / "index.html")
+    (output / "performance_summary.json").unlink(missing_ok=True)
+    charts = output / "charts"
+    charts.mkdir(exist_ok=True)
+    names = [
+        *(Path(name) for name in REPORT_FILES if name not in {"index.html", "performance_summary.json"}),
+        *(Path("charts") / name for name in REPORT_CHARTS),
+        Path("performance_summary.json"), Path("index.html"),
+    ]
+    for name in names:
+        source = staged / name
+        destination = output / name
+        if source.is_file():
+            source.replace(destination)
+        else:
+            destination.unlink(missing_ok=True)
+
+
+def publish_report(staged: Path, output: Path, *, identity: dict, latest: bool, history: bool) -> None:
+    """Publish a complete bundle per destination under the report writer lock."""
+    if latest:
+        latest_stage = staged.parent / "latest"
+        shutil.copytree(staged, latest_stage)
+    if history:
+        history_dir = output / "history"
+        history_dir.mkdir(exist_ok=True)
+        history_stage = staged.parent / "history"
+        shutil.copytree(staged, history_stage)
+        _install_directory(history_stage, history_dir / identity["report_id"])
+    _replace_root(staged, output, identity["observation_date"])
+    if latest:
+        _install_directory(latest_stage, output / "latest")

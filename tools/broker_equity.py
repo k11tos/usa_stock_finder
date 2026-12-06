@@ -7,7 +7,7 @@ import fcntl
 import io
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
@@ -35,6 +35,15 @@ class InvalidBrokerRecord(ValueError):
 
 
 @dataclass
+class BrokerRunIndex:
+    """Track expected run identities even when daily selection drops a row."""
+
+    malformed_input: bool = False
+    rejected: set[str] = field(default_factory=set)
+    valid_dates: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class BrokerEquityData:
     """Selected observations plus the untouched input for diagnostic publication."""
 
@@ -44,6 +53,7 @@ class BrokerEquityData:
     original_csv_bytes: bytes | None = None
     rejected_records: bool = False
     ambiguous_selection: bool = False
+    runs: BrokerRunIndex = field(default_factory=BrokerRunIndex)
 
 
 def _validate_record(row: dict, as_of: datetime) -> pd.Timestamp:
@@ -142,15 +152,18 @@ def parse_broker_equity(content: bytes, start_date: str | None = None, end_date:
     try:
         result.original_csv = result.original_csv_bytes.decode("utf-8")
     except UnicodeDecodeError:
+        result.runs.malformed_input = True
         result.warnings.append("Invalid UTF-8 in broker KRW snapshot CSV; no observations selected.")
         return result
     try:
         reader = csv.DictReader(io.StringIO(result.original_csv), strict=True)
         if reader.fieldnames != HEADERS:
+            result.runs.malformed_input = True
             result.warnings.append("Invalid broker KRW CSV header; expected the complete Stage 2 structure.")
             return result
         rows = list(reader)
     except csv.Error:
+        result.runs.malformed_input = True
         result.warnings.append("Malformed broker KRW CSV; no observations selected.")
         return result
 
@@ -165,6 +178,7 @@ def parse_broker_equity(content: bytes, start_date: str | None = None, end_date:
             if row != seen[run_id]:
                 result.rejected_records = True
                 conflicting_ids.add(run_id)
+                result.runs.rejected.add(run_id)
                 result.warnings.append(f"Row {number}: conflicting duplicate run ID; all its records quarantined.")
             continue
         seen[run_id] = row
@@ -172,10 +186,12 @@ def parse_broker_equity(content: bytes, start_date: str | None = None, end_date:
             fetched = _validate_record(row, current)
         except InvalidBrokerRecord as exc:
             result.rejected_records = True
+            result.runs.rejected.add(run_id)
             result.warnings.append(f"Row {number}: invalid broker KRW record: {exc}.")
             continue
         except (ValueError, TypeError, OverflowError):
             result.rejected_records = True
+            result.runs.rejected.add(run_id)
             # Describe the failed contract without echoing private/raw CSV values.
             result.warnings.append(f"Row {number}: invalid broker KRW record; verify source, KRW currency, "
                                    "finite amounts, positive equity, date/timestamp and record structure.")
@@ -184,6 +200,7 @@ def parse_broker_equity(content: bytes, start_date: str | None = None, end_date:
 
     valid_rows = [(row, fetched) for row, fetched in valid_rows
                   if row["run_id"] not in conflicting_ids]
+    result.runs.valid_dates = {row["run_id"]: row["run_date"] for row, _ in valid_rows}
     if not valid_rows:
         return result
     frame = pd.DataFrame([row for row, _ in valid_rows])
