@@ -608,3 +608,61 @@ def test_opt_in_main_reports_the_observation_persisted_by_its_collector(daily_ru
     summary = json.loads(daily_run["summary_path"].read_text(encoding="utf-8"))
     assert summary["scheduled_report"]["freshness"] == "current_persisted"
     assert_trade_details(sent_message(daily_run))
+
+
+@pytest.mark.parametrize("has_trades", [True, False])
+def test_opt_in_operational_diagnostics_follow_one_daily_message(daily_run, monkeypatch, has_trades):
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    import krw_report_diagnostics
+    import krw_report_runner
+    from tests.test_broker_equity_report import record, write_records
+    from tests.test_krw_report_runner import CLOSE, DAY, OPEN, RUN, FixedTime
+    from tests.test_krw_twr import write_test_calendar
+
+    if not has_trades:
+        finder, _, _, _, stages = daily_run["prepare"].return_value
+        daily_run["prepare"].return_value = finder, [], [], set(), stages
+        daily_run["shares"].clear()
+        daily_run["decisions"].clear()
+    monkeypatch.setattr(krw_report_runner, "datetime", FixedTime)
+    monkeypatch.setattr(main, "generate_run_metadata", lambda: (RUN, DAY))
+    monkeypatch.setenv("PERFORMANCE_REPORT_KRW_POST_COLLECTION", "true")
+    monkeypatch.setenv("PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED", "true")
+    monkeypatch.setenv("PERFORMANCE_REPORT_TELEGRAM_ENABLED", "false")
+    monkeypatch.setenv("PERFORMANCE_REPORT_DATA_SOURCE", "broker_krw")
+    monkeypatch.setenv("PERFORMANCE_KRW_SNAPSHOT_ENABLED", "true")
+    monkeypatch.setattr(krw_report_runner, "_env_list", lambda *_args: [])
+    data = Path("data/live")
+    data.mkdir(parents=True)
+    write_records(data / "broker_equity_snapshots.csv", [dict(record(), fetched_at_kst=OPEN)])
+    write_test_calendar(data / "krw_observation_calendar.csv", {1, 2})
+
+    def fetch_current():
+        message = sent_message(daily_run)
+        if has_trades:
+            assert_trade_details(message)
+        else:
+            assert len(message.splitlines()) == 5
+        return {**EQUITY, "fetched_at_kst": CLOSE, "total_asset_krw": 1050000.0}
+
+    async def send_diagnostic(*args, **_kwargs):
+        assert len(sent_messages(daily_run)) == 1
+        assert "[flow_missing]" in args[2]
+
+    fetch = MagicMock(side_effect=fetch_current)
+    send = AsyncMock(side_effect=send_diagnostic)
+    monkeypatch.setattr(equity_runner, "fetch_overseas_portfolio_equity", fetch)
+    monkeypatch.setattr(krw_report_diagnostics, "send_private_telegram_message", send)
+    main.main()
+    fetch.assert_called_once_with()
+    send.assert_awaited_once()
+    assert len(sent_messages(daily_run)) == 1
+    assert krw_report_diagnostics.STATE_PATH.exists()
+
+    daily_run["bot"].sendMessage.reset_mock()
+    main.main()
+    fetch.assert_called_once_with()
+    send.assert_awaited_once()
+    assert len(sent_messages(daily_run)) == 1

@@ -10,7 +10,7 @@ import pytest
 
 import krw_report_runner as runner
 from tests.test_broker_equity_report import record, write_records
-from tests.test_krw_twr import attestation, write_csv, write_test_calendar
+from tests.test_krw_twr import attestation, flow, write_csv, write_test_calendar
 from tools import krw_benchmarks, report_publication
 from tools.broker_equity import KST
 from tools.krw_twr import FLOW_HEADERS
@@ -56,6 +56,7 @@ def published(output):
 
 def test_cli_uses_exact_persisted_observation_and_only_reports(trial, monkeypatch, capsys):
     import broker_equity_snapshot_runner
+    import krw_report_diagnostics
     import main
     import telegram_utils
 
@@ -65,6 +66,8 @@ def test_cli_uses_exact_persisted_observation_and_only_reports(trial, monkeypatc
     monkeypatch.setattr(main, "main", blocked)
     monkeypatch.setattr(main, "send_telegram_message", blocked)
     monkeypatch.setattr(telegram_utils, "send_telegram_message", blocked)
+    monkeypatch.setattr(krw_report_diagnostics, "send_private_telegram_message", blocked)
+    monkeypatch.setenv("PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED", "true")
     snapshot, ledger, calendar, _, output = trial
     originals = [path.read_bytes() for path in (snapshot, ledger, calendar)]
     args = ["--run-id", RUN, "--observation-date", DAY, "--output", str(output),
@@ -84,6 +87,7 @@ def test_cli_uses_exact_persisted_observation_and_only_reports(trial, monkeypatc
     assert (output / "history" / status["report_id"] / "equity_curve.csv").is_file()
     assert originals == [path.read_bytes() for path in (snapshot, ledger, calendar)]
     blocked.assert_not_called()
+    assert not krw_report_diagnostics.STATE_PATH.exists()
 
     assert runner.main(args) == 0
     retry_status = json.loads(capsys.readouterr().out)
@@ -264,3 +268,39 @@ def test_old_retry_does_not_replace_newer_publication(trial):
     assert retry.identity["freshness"] == "stale"
     assert retry.publication == "superseded"
     assert published(output)["scheduled_report"] == first.identity
+
+
+@pytest.mark.parametrize("defect", ["flow_missing", "flow_pending", "flow_timing", "calendar_gap",
+                                    "calendar_conflict", "scheduled_observation_missing"])
+def test_scheduled_report_exposes_structured_evidence_issues(trial, defect):
+    snapshot, ledger, calendar, rows, output = trial
+    bounds = {"interval_start": OPEN, "interval_end": CLOSE}
+    start = OPEN
+    if defect == "flow_missing":
+        ledger.unlink()
+    elif defect == "flow_pending":
+        write_csv(ledger, FLOW_HEADERS, [attestation(**bounds, verification_status="pending")])
+    elif defect == "flow_timing":
+        write_csv(ledger, FLOW_HEADERS, [attestation(**bounds), flow(
+            123, "intraday", **bounds, effective_at=f"{DAY}T12:00:00+09:00", source="private reference",
+        )])
+    elif defect == "calendar_gap":
+        calendar.unlink()
+        ledger.unlink()
+    elif defect == "calendar_conflict":
+        write_test_calendar(calendar, {2})
+    else:
+        start = "2025-12-31T16:00:01+09:00"
+        write_records(snapshot, [dict(record("2025-12-31"), fetched_at_kst=start), rows[-1]])
+        append = calendar.read_text(encoding="utf-8") + "2025-12-31,scheduled,verified,test,test\n"
+        calendar.write_text(append, encoding="utf-8")
+        write_csv(ledger, FLOW_HEADERS, [attestation(interval_start=start, interval_end=CLOSE)])
+    result = report(output, diagnostics=True)
+    expected = [(defect, start[:10], DAY)]
+    if defect == "calendar_gap":
+        expected.append(("flow_missing", start[:10], DAY))
+    assert result.evidence_issues == expected
+    assert result.validation == "diagnostic"
+    assert result.publication == "published"
+    assert published(output)["cumulative_return_pct"] is None
+    assert "evidence_issues" not in published(output)

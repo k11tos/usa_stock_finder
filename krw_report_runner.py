@@ -36,7 +36,7 @@ FRESHNESS_MESSAGES = {
 
 
 @dataclass
-class ReportOutcome:
+class ReportOutcome:  # pylint: disable=too-many-instance-attributes
     """Independently describe generation, validation, freshness and publication."""
 
     identity: dict
@@ -46,6 +46,8 @@ class ReportOutcome:
     latest_published: bool = False
     error: str | None = None
     summary: dict = field(default_factory=dict, repr=False)
+    evidence_issues: list[tuple[str, str, str]] | None = field(default=None, repr=False)
+    publication_targets: tuple[str, ...] = field(default=(), repr=False)
 
     def status(self) -> dict:
         return {
@@ -147,6 +149,7 @@ def _build(staged, outcome, captured, expected_run, collection, benchmarks):
         data_source="broker_krw", output=staged, benchmarks=benchmarks,
         start_date=None, end_date=identity["observation_date"], krw_inputs=inputs,
         scheduled_report=identity, publish_latest=False, history=False,
+        evidence_issues=outcome.evidence_issues,
     ))
     summary = json.loads((staged / "performance_summary.json").read_text(encoding="utf-8"))
     if (summary["scheduled_report"] != identity or summary["end_date"] != identity["observation_date"]
@@ -160,6 +163,8 @@ def _build(staged, outcome, captured, expected_run, collection, benchmarks):
     ]
     if any(not path.is_file() or not path.stat().st_size for path in required):
         raise ValueError("The staged report bundle is incomplete.")
+    if not validated and loaded.rejected_records and outcome.evidence_issues is not None:
+        outcome.evidence_issues.append(("snapshot_rejected", summary["start_date"], summary["end_date"]))
     outcome.summary = summary
     outcome.generation = "generated"
     outcome.validation = "validated" if validated else "diagnostic"
@@ -217,13 +222,14 @@ def _generate_and_publish(output, outcome, expected_run, collection, benchmarks,
 def run_krw_report(
     run_id: str, observation_date: str, *, collection: str = "standalone", output: Path | None = None,
     benchmarks: list[str] | None = None, latest: bool | None = None, history: bool | None = None,
+    diagnostics: bool = False,
 ) -> ReportOutcome:
     """Build/publish only the report. Scheduled runs and the CLI share this implementation."""
     now = datetime.now(broker_equity.KST)
     outcome = ReportOutcome({
         "run_id": None, "observation_date": None, "freshness": "unchecked", "fetched_at_kst": None,
         "report_id": f"{now:%Y%m%d_%H%M%S}-{uuid4().hex}",
-    })
+    }, evidence_issues=[] if diagnostics else None)
     try:
         expected_run = datetime.strptime(run_id, "%Y%m%d_%H%M%S").replace(tzinfo=broker_equity.KST)
         if (expected_run.strftime("%Y%m%d_%H%M%S") != run_id
@@ -241,6 +247,10 @@ def run_krw_report(
     benchmarks = benchmarks if benchmarks is not None else _env_list("PERFORMANCE_REPORT_BENCHMARKS", ["SPY", "IWM"])
     latest = latest if latest is not None else _env_bool("PERFORMANCE_REPORT_PUBLISH_LATEST", True)
     history = history if history is not None else _env_bool("PERFORMANCE_REPORT_HISTORY", False)
+    if diagnostics:
+        outcome.publication_targets = tuple(
+            name for name, requested in (("root", True), ("latest", latest), ("history", history)) if requested
+        )
     try:
         output.mkdir(parents=True, exist_ok=True)
         with writer_lock(output / "scheduled-report", "Scheduled report"):
