@@ -9,11 +9,15 @@ from stock_operations import fetch_overseas_portfolio_equity
 logger = logging.getLogger(__name__)
 
 
+def broker_equity_collection_enabled() -> bool:
+    return os.getenv("PERFORMANCE_KRW_SNAPSHOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def collect_broker_equity_snapshot_safely(
     run_id: str, run_date: str, output_dir: str = "data/live",
 ) -> bool:
     """Return True only for a new persisted record; optional failures stay local."""
-    if os.getenv("PERFORMANCE_KRW_SNAPSHOT_ENABLED", "false").strip().lower() not in {"1", "true", "yes", "on"}:
+    if not broker_equity_collection_enabled():
         return False
     try:
         if broker_equity_snapshot_exists(run_id, output_dir):

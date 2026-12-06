@@ -42,9 +42,10 @@ import pandas as pd
 import yfinance as yf
 from dotenv import load_dotenv
 
-from broker_equity_snapshot_runner import collect_broker_equity_snapshot_safely
+from broker_equity_snapshot_runner import broker_equity_collection_enabled, collect_broker_equity_snapshot_safely
 from config import ConfigError, EnvironmentConfig, InvestmentConfig, ScheduleConfig, StrategyConfig
 from file_utils import load_json, read_csv_first_column, save_json
+from krw_report_runner import post_collection_krw_enabled, run_krw_report
 from live_performance_logger import (
     append_account_snapshots,
     append_trade_signals,
@@ -1793,7 +1794,10 @@ def main() -> None:
         _send_daily_report(daily_message)
         raise
 
-    if telegram_message:
+    post_collection_report = post_collection_krw_enabled()
+    if post_collection_report:
+        _send_daily_report(daily_message)
+    elif telegram_message:
         # Report generation downloads benchmark data and writes artifacts. It is
         # optional, so never put it on the actionable-trade delivery path.
         _send_daily_report(daily_message)
@@ -1824,10 +1828,12 @@ def main() -> None:
         final_items=final_items,
         entry_symbol_set=entry_symbol_set,
     )
-    collect_broker_equity_snapshot_safely(run_id, run_date)
+    collected = collect_broker_equity_snapshot_safely(run_id, run_date)
+    if post_collection_report:
+        _run_post_collection_krw_report(run_id, run_date, collected)
 
 
-def _send_daily_report(daily_message: str, *, failure_alert: bool = False) -> None:
+def _send_daily_report(daily_message: str, *, failure_alert: bool = False, optional_metrics: bool = False) -> None:
     """Send exactly one already-composed daily Telegram report."""
     bot_token = EnvironmentConfig.get("TELEGRAM_BOT_TOKEN")
     chat_id = EnvironmentConfig.get("TELEGRAM_CHAT_ID")
@@ -1840,9 +1846,11 @@ def _send_daily_report(daily_message: str, *, failure_alert: bool = False) -> No
             if failure_alert:
                 logger.error("Balance failure Telegram alert delivery failed")
                 return
-            logger.warning("Daily Telegram notification failed: %s", str(exc))
+            if not optional_metrics:
+                logger.warning("Daily Telegram notification failed: %s", str(exc))
             raise
-        logger.debug(daily_message)
+        if not optional_metrics:
+            logger.debug(daily_message)
     else:
         logger.error("Missing Telegram API credentials")
 
@@ -1855,6 +1863,32 @@ def _run_performance_report_after_trade_alert() -> None:
             _send_daily_report(performance_message)
     except Exception as exc:  # optional reporting must never suppress a sent trade alert
         logger.warning("Performance report notification preparation failed (continuing main flow): %s", str(exc))
+
+
+def _run_post_collection_krw_report(run_id: str, run_date: str, collected: bool) -> None:
+    """Keep optional reporting and metrics delivery off the daily alert path."""
+    try:
+        collection = "new" if collected else "unchanged" if broker_equity_collection_enabled() else "disabled"
+        result = run_krw_report(run_id, run_date, collection=collection)
+        logger.info("Scheduled KRW report: %s", json.dumps(result.status()))
+        if (
+            result.publication != "published" or not result.latest_published or result.validation != "validated"
+            or result.identity["freshness"] != "current_new"
+            or os.getenv("PERFORMANCE_REPORT_TELEGRAM_ENABLED", "false").strip().lower() != "true"
+        ):
+            return
+        report_url = os.getenv("PERFORMANCE_REPORT_URL", "").strip()
+        if not report_url:
+            return
+        summary_path = os.path.join(
+            os.getenv("PERFORMANCE_REPORT_OUTPUT_DIR", "outputs/performance"), "latest", "performance_summary.json",
+        )
+        with open(summary_path, encoding="utf-8") as stream:
+            published = json.load(stream)
+        if published.get("scheduled_report") == result.identity:
+            _send_daily_report(build_performance_summary_message(result.summary, report_url), optional_metrics=True)
+    except Exception as exc:
+        logger.warning("Scheduled KRW report or optional metrics delivery failed: %s", type(exc).__name__)
 
 
 def _load_performance_summary_if_enabled(report_generated: bool) -> str | None:

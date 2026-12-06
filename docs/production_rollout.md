@@ -300,6 +300,8 @@ period with CLI dates, but label the period accurately.
 
 ## 5. Generate a preview, then enable KRW reporting
 
+For the Stage D scheduled path, see [KRW reporting after snapshot collection](krw_post_collection_reporting.md) for the exact run preview and opt-in approval.
+
 Use the image directly for **report-only** execution with live data read-only.
 For a bind mount set `DATA_SOURCE` to its absolute host path; for an explicitly
 named volume use `type=volume,src=ACTUAL_NAME,dst=/py_app/data,readonly` instead.

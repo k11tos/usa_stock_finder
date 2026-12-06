@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import argparse
 import csv
-import fcntl
 import hashlib
 import io
-import os
 import re
 import stat
 import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -21,7 +19,7 @@ import pandas as pd
 
 from tools.broker_equity import KST, parse_broker_equity
 from tools.krw_twr import ATTESTATIONS, FLOW_HEADERS, load_external_flow_ledger, load_observation_calendar
-from tools.reviewed_csv import READ_FLAGS, replace_csv, writer_lock
+from tools.reviewed_csv import read_locked, replace_csv, validated_copy, writer_lock
 
 MANIFEST_HEADERS = [key for key in FLOW_HEADERS if key not in {"source", "description"}]
 
@@ -35,30 +33,6 @@ class Plan:
     additions: list[dict] = field(default_factory=list)
     no_ops: int = 0
     token: str = ""
-
-
-@contextmanager
-def _read_locked(path, label, *, optional=False):
-    try:
-        descriptor = os.open(path, os.O_RDONLY | READ_FLAGS)
-    except FileNotFoundError:
-        if not optional:
-            raise
-        yield None, None
-        return
-    with os.fdopen(descriptor, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError(f"{label} must be a regular file with a single link.")
-        fcntl.flock(handle, fcntl.LOCK_SH)
-        yield handle.read(), info
-
-
-def _validated_copy(content, loader, **kwargs):
-    with NamedTemporaryFile() as staged:
-        staged.write(content)
-        staged.flush()
-        return loader(staged.name, **kwargs)
 
 
 def _append_rows(original, rows):
@@ -75,7 +49,7 @@ def _append_rows(original, rows):
 def _ledger(content):
     if content is None:
         content = _append_rows(None, [])
-    return _validated_copy(content, load_external_flow_ledger, allow_empty=True)
+    return validated_copy(content, load_external_flow_ledger, allow_empty=True)
 
 
 def _manifest(content, review_ref):
@@ -200,7 +174,7 @@ def _plan_token(args, snapshot, calendar, original, manifest, proposed):
 def _build_plan(args, snapshot_bytes, calendar_bytes, original, manifest_bytes):
     plan = Plan()
     plan.observations = _observations(args, snapshot_bytes, plan)
-    calendar = _validated_copy(calendar_bytes, load_observation_calendar)
+    calendar = validated_copy(calendar_bytes, load_observation_calendar)
     existing = _ledger(original)
     if existing.warnings:
         plan.conflicts.extend(existing.warnings)
@@ -234,14 +208,14 @@ def _run(args):
     # snapshot inode only. Calendar and ledger writers must use their sidecars.
     calendar_lock = writer_lock(args.calendar, "Calendar") if args.apply else nullcontext()
     ledger_lock = writer_lock(args.ledger, "Ledger") if args.apply else nullcontext()
-    with _read_locked(args.snapshots, "Snapshot", optional=True) as (snapshot, _), calendar_lock, ledger_lock:
-        with _read_locked(args.calendar, "Calendar", optional=True) as (calendar, _):
-            with _read_locked(args.ledger, "Ledger", optional=True) as (original, previous):
+    with read_locked(args.snapshots, "Snapshot", optional=True) as (snapshot, _), calendar_lock, ledger_lock:
+        with read_locked(args.calendar, "Calendar", optional=True) as (calendar, _):
+            with read_locked(args.ledger, "Ledger", optional=True) as (original, previous):
                 if args.apply and previous and stat.S_IMODE(previous.st_mode) & ~0o640:
                     raise ValueError("Ledger mode must allow access only to its owner and optional group read.")
                 manifest = None
                 if args.manifest:
-                    with _read_locked(args.manifest, "Manifest") as (manifest, _):
+                    with read_locked(args.manifest, "Manifest") as (manifest, _):
                         pass
                 plan, proposed = _build_plan(args, snapshot or b"", calendar or b"", original, manifest)
             if args.apply and not plan.conflicts:
