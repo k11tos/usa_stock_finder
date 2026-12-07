@@ -4,6 +4,101 @@ Verified returns between consecutive actual observations across weekends and
 holidays require both a reviewed collection calendar and complete flow evidence. Stage 5's historical-FX comparisons and report status
 contracts remain; see [validated KRW charts](validated_krw_charts.md).
 
+## Operator-managed external flows (Step 1)
+
+Strict verification is the default. The separate `operator_managed_v1` policy
+permits an assumption about the completeness of an explicitly initialized
+manual register. Under this policy, the operator treats unregistered external
+capital movements as zero within the configured scope. The register and the
+reviewed KST calendar remain separate inputs. Balance changes and broker API
+responses do not supply completeness evidence.
+
+| Evidence for the exact selected interval | Strict or before the effective observation | Covered by `operator_managed_v1` |
+| --- | --- | --- |
+| Verified complete attestation, all event evidence verified, boundary timing available | `verified_zero` with no events or `verified_nonzero` with events | Same verified result |
+| Initialized valid register, no matching or overlapping evidence | Unavailable | `assumed_zero` |
+| Valid boundary event rows, no completeness attestation | Unavailable | `registered_assumed_complete` |
+| Any pending event or attestation, or an explicit incomplete attestation | Unavailable | Unavailable |
+| Duplicate record IDs, conflicting or overlapping declarations, malformed, empty without headers, missing or unreadable ledger | Unavailable | Unavailable |
+| Superseded evidence whose declared interval overlaps the selected interval | Unavailable | Unavailable |
+| Intraday, date-only or unknown flow timing, rejected observations, missing scheduled observations, missing calendar coverage, or invalid equity | Unavailable | Unavailable |
+
+The existing CSV format applies to both policies. A readable file containing
+the exact ledger header and no records is an initialized register for the
+opted-in calculation. Use `load_external_flow_ledger(path, allow_empty=True)`
+for that calculation so the header-only register is accepted. A `verified`
+**event** row means the operator checked the individual amount,
+classification, source and timing against the selected observation pair.
+Completeness is supported separately by a verified `complete` row. An operator
+can register a checked event without such an attestation. Leave unconfirmed
+evidence `pending`. `start` means after opening and `end` means before closing.
+A timestamp that equals an endpoint still requires evidence of that order.
+Timing ambiguity remains unavailable even when offsetting amounts cancel.
+Validated amounts at the same boundary can be summed for `(E-F)/(B+S)-1`.
+The presence of event rows determines provenance even when their net is zero.
+
+### Report contract and compatibility
+
+Pass `OperatorFlowPolicy(effective_from_run_id=..., effective_from_kst=...)`
+to `calculate_twr` or via `KrwReportInputs.flow_policy` for an offline report.
+The effective instant is normalized to KST and compared along with the run ID
+against the selected observation. The first eligible interval opens at that
+observation. If it is absent from the selection or superseded, assumptions
+are disabled for the selection. Matching declarations take precedence and a
+different overlapping declaration blocks the affected interval. Strictly
+verified intervals can still be computed where their evidence continues to
+match. A TWR index ends at the first unavailable interval, even if a later
+interval is individually computable. Ambiguous snapshot ties block the
+opted-in report.
+
+- `performance_summary.json` includes `flow_policy` only for opted-in reports.
+  It describes the version, effective run ID and KST instant, presence of the
+  effective observation, register initialization, and exact first and last
+  covered endpoints and count. Temporal coverage is separate from eligibility
+  to compute a return. `interval_return_counts` counts individual returns by
+  provenance, including `unavailable`, across the selected observations.
+  `returns_computable` describes full-period TWR availability.
+- `returns_validated` still requires a fully verified period. The legacy
+  `external_cash_flow_completeness` field stays `unknown` if the period uses
+  an assumption. `valid_interval_return_count` and `valid_daily_return_count`
+  continue to count verified returns. Full-period TWR and drawdown in an
+  opted-in report can use assumptions. Annualized volatility uses the same
+  equal-elapsed-duration check on computable samples. CAGR remains N/A.
+- `twr_curve.csv` adds `flow_policy_covered`, `return_computable` and
+  `return_provenance` in opted-in reports. `return_valid` remains verified-only.
+  `flow_status` describes flow evidence. `return_provenance` describes the
+  calculation after applying calendar, snapshot, timing and equity checks.
+  The opening observation is `baseline` and excluded from counts.
+- `tools/performance_report.py` labels a computable, assumption-based report
+  `computed_under_assumptions` and marks assumption coverage in the existing
+  HTML, Markdown and TWR chart outputs. `build_report` still returns whether
+  the KRW period is verified. `tools/krw_benchmarks.py` remains gated by
+  `returns_validated`, so benchmark and excess metrics are unavailable for
+  assumption-based reports in this stage.
+- `krw_report_runner.py` and `performance_report_runner.py` continue through
+  strict inputs. The scheduled identity path requires strict verification.
+  The scheduled publisher and `krw_report_diagnostics.py` keep their existing
+  verified-report checks. The standalone calculation emits no `flow_missing`
+  evidence issue for a valid assumed-zero interval. The existing scheduled
+  diagnostic routing and recovery still require verified results.
+- The optional post-collection notification in `main.py` requires a
+  validated, freshly published report. `telegram_utils.py` withholds numeric
+  assumption-based returns when formatting a KRW summary. The legacy USD
+  report and its consumers continue through their existing entry points.
+
+### Rollout
+
+Step 1 adds an explicit report-input option for offline fixtures and future
+integration. Scheduled, CLI and environment entry points continue to select
+strict verification. Before a separately approved rollout, identify the exact
+selected closing observation at the end of the verified history from private
+input, including its run ID and timezone-aware fetch instant. Compare the
+strict verified prefix with the opt-in preview, confirm register and calendar
+validity, and check a missing-evidence interval and recovery. The proposed
+December 4 boundary requires this private verification. Keep the reviewed
+history and existing ledger rows intact. Production activation depends on
+the remaining management, reporting, and rollout stages of issue #201.
+
 ## Accounting boundary (defined before implementation)
 
 Dependencies: merged Stage 1 #164 (`355f164`), Stage 2 #165 (`baf80b1`),
@@ -53,7 +148,7 @@ record_id,interval_start,interval_end,effective_at,amount_krw,currency,classific
 - `timing`: `start`, `end`, `intraday`, or `unknown` for flows.
 - `source` and `description` are mandatory evidence references/context (no
   credentials). `verification_status` is `verified` or `pending`.
-- Each interval also needs exactly one attestation row: classification
+- Strict verification also requires one attestation row per interval with classification
   `complete` or `incomplete`, amount `0`, empty `effective_at`, timing `none`.
   `complete` + `verified` asserts the entire list of external flows in that
   interval has been reconciled, including that there are no omitted events.
@@ -61,7 +156,7 @@ record_id,interval_start,interval_end,effective_at,amount_krw,currency,classific
   One or more verified events means **verified nonzero flows**, even if net zero.
   Missing/pending/incomplete attestation or pending events means **unknown**.
 
-For example, a synthetic end-boundary deposit of KRW 50 requires both rows below
+For example, verifying a synthetic end-boundary deposit of KRW 50 requires both rows below
 (the matching broker opening/closing timestamps are at 16:00 KST). To verify
 zero flows, retain only the complete attestation **after** reconciling evidence:
 
@@ -71,8 +166,9 @@ review-2,2026-01-01T16:00:00+09:00,2026-01-02T16:00:00+09:00,,0,KRW,complete,non
 deposit-2,2026-01-01T16:00:00+09:00,2026-01-02T16:00:00+09:00,2026-01-02T16:00:00+09:00,50,KRW,deposit,end,synthetic statement,Deposit immediately before closing valuation,verified
 ```
 
-An empty/missing/unreadable/malformed ledger is unknown, never zero. Invalid
-rows, duplicate IDs, conflicting attestations or overlapping declared intervals
+Strict verification requires ledger records. An absent or unreadable ledger
+leaves flow history unknown under either policy. Invalid rows, duplicate IDs,
+conflicting attestations or overlapping declared intervals
 invalidate the ledger as a whole, with sanitized diagnostics. Readers lock the
 file; manual maintenance should use an atomic file replacement or exclusive lock.
 
@@ -97,10 +193,11 @@ pre/post-flow intraday valuations and does not substitute Modified Dietz or an
 assumed end-of-day time for such events.
 
 Returns use consecutive actual validated broker observations, preserving their
-fetch timestamps and dates. Friday-to-Monday, holidays and longer gaps are valid
-only with explicit verified calendar coverage and complete verified flow evidence matching **both exact timestamps for
-the entire interval**. Separate shorter ledger intervals cannot substitute for
-that evidence. No snapshots, daily paths or zero flows are inferred.
+fetch timestamps and dates. Friday-to-Monday, holidays and longer gaps require
+explicit verified calendar coverage under either policy. Strict verification
+also requires complete flow evidence matching **both exact timestamps for the
+entire interval**. Separate shorter ledger intervals cannot substitute for that
+evidence. The calculation uses actual snapshots without daily interpolation.
 
 ### Explicit observation calendar
 
@@ -154,8 +251,8 @@ intervals with `calendar_days == 1`. A multi-day return is never labeled daily.
 `I[0] = 100`; `I[t] = I[t-1] * (1+r[t])`.
 `cumulative TWR = (I[last]/100 - 1)*100%`.
 `drawdown[t] = (I[t]/max(I[0:t]) - 1)*100%`.
-Annualized volatility uses sample standard deviation of verified **interval**
-returns, `std(r, ddof=1)*sqrt(365.25 / d)*100%`, only if all observed intervals
+In strict mode, annualized volatility uses sample standard deviation of verified
+**interval** returns, `std(r, ddof=1)*sqrt(365.25 / d)*100%`, only if all observed intervals
 have exactly the same positive elapsed duration `d` (in 24-hour days) and at
 least two returns are valid. This is the conventional equal-period arithmetic
 return estimator, assuming independent, stationary increments. `d=1` preserves
@@ -193,11 +290,13 @@ Synthetic reconciliation examples (Friday opening to Monday closing):
 | 100 | 60 | 0 | -40 | 0% |
 | 100 | 165 | 50 | 0 | 10% |
 
-Every example requires explicit complete verification. Without it, the result
-is N/A. Chaining +10%, -10%, +10% gives indices 100, 110, 99, 108.9, cumulative
+In strict mode, every example requires explicit complete verification. Chaining
++10%, -10%, +10% gives indices 100, 110, 99, 108.9, cumulative
 TWR +8.9% and observed MDD -10%, even when one interval spans a weekend.
 
 ## Operation and outputs
+
+The existing CLI generates a strict-mode preview.
 
 ```bash
 python tools/performance_report.py --data-source broker_krw \

@@ -31,6 +31,10 @@ CURVE_COLUMNS = [
     "end_flow_krw", "daily_return", "return_valid", "reason", "twr_index", "drawdown_pct",
     "interval_return", "interval_days", "calendar_days", "gap_warning",
 ]
+OPERATOR_FLOW_POLICY = "operator_managed_v1"
+OPERATOR_CURVE_COLUMNS = ["flow_policy_covered", "return_computable", "return_provenance"]
+VERIFIED_FLOW_STATUSES = {"verified_zero", "verified_nonzero"}
+ASSUMED_FLOW_STATUSES = {"assumed_zero", "registered_assumed_complete"}
 TIMING_CONVENTION = "Verified start-after-opening / end-before-closing flows; intraday or unknown timing is N/A."
 VOLATILITY_CONVENTION = (
     "Sample standard deviation of verified interval returns × sqrt(365.25 / elapsed interval days). "
@@ -46,6 +50,7 @@ class ExternalFlowLedger:
 
     intervals: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    initialized: bool = False
 
 
 def _timestamp(value: str) -> pd.Timestamp:
@@ -53,6 +58,28 @@ def _timestamp(value: str) -> pd.Timestamp:
     if pd.isna(stamp) or stamp.tzinfo is None:
         raise ValueError("timezone-aware timestamp required")
     return stamp.tz_convert("Asia/Seoul")
+
+
+@dataclass(frozen=True)
+class OperatorFlowPolicy:
+    """Opt in at a specific selected observation, including its run identity."""
+
+    effective_from_run_id: str
+    effective_from_kst: str
+
+    def __post_init__(self):
+        if not isinstance(self.effective_from_run_id, str) or not self.effective_from_run_id.strip():
+            raise ValueError("The effective observation requires a run ID.")
+        object.__setattr__(self, "effective_from_kst", _timestamp(self.effective_from_kst).isoformat())
+
+    def matches(self, observation: dict) -> bool:
+        """Compare the selected identity using the exact fetch instant."""
+        if observation.get("run_id") != self.effective_from_run_id:
+            return False
+        try:
+            return _timestamp(observation["fetched_at_kst"]).isoformat() == self.effective_from_kst
+        except (ValueError, TypeError, OverflowError):
+            return False
 
 
 @dataclass
@@ -162,7 +189,7 @@ def _parse_row(raw: dict) -> dict:
 
 def load_external_flow_ledger(path: str | Path = DEFAULT_KRW_FLOWS, *,
                               allow_empty: bool = False) -> ExternalFlowLedger:
-    """Fail closed on malformed evidence; an absent event is never a zero assertion."""
+    """Recognize initialization only after validating the header and all rows."""
     result = ExternalFlowLedger()
     try:
         with Path(path).open(encoding="utf-8", newline="") as handle:
@@ -191,20 +218,33 @@ def load_external_flow_ledger(path: str | Path = DEFAULT_KRW_FLOWS, *,
             "KRW external-flow ledger missing, unreadable or invalid; flow history is unknown. "
             "Verify schema, unique IDs, nonoverlapping intervals, KRW amounts, evidence and timing.",
         ])
+    result.initialized = True
     if not result.intervals and not allow_empty:
         result.warnings.append("KRW external-flow ledger is empty; flow history is unknown.")
     return result
 
 
-def _interval_flows(ledger: ExternalFlowLedger, start: pd.Timestamp, end: pd.Timestamp) -> tuple:
+def _interval_flows(ledger: ExternalFlowLedger, start: pd.Timestamp, end: pd.Timestamp, *,
+                    policy_covered: bool) -> tuple:
     rows = ledger.intervals.get((start, end), [])
+    if policy_covered:
+        if not ledger.initialized or ledger.warnings:
+            return "unknown", None, None, "An initialized valid KRW flow register is required.", "flow_missing"
+        if not rows and any(start < declared_end and declared_start < end
+                            for declared_start, declared_end in ledger.intervals):
+            return ("unknown", None, None, "Declared flow boundaries differ from selected observations.",
+                    "flow_pending")
     coverage = [row for row in rows if row["classification"] in ATTESTATIONS]
-    if (len(coverage) != 1 or coverage[0]["classification"] != "complete"
+    if ((coverage and (len(coverage) != 1 or coverage[0]["classification"] != "complete"))
+            or (not coverage and not policy_covered)
             or any(row["verification_status"] != "verified" for row in rows)):
         return ("unknown", None, None, "External cash-flow completeness is unknown or incomplete.",
                 "flow_pending" if rows else "flow_missing")
     flows = [row for row in rows if row["classification"] not in ATTESTATIONS]
-    status = "verified_nonzero" if flows else "verified_zero"
+    if coverage:
+        status = "verified_nonzero" if flows else "verified_zero"
+    else:
+        status = "registered_assumed_complete" if flows else "assumed_zero"
     if any(row["timing"] not in {"start", "end"} for row in flows):
         return status, None, None, (
             "Intraday or unknown flow timing lacks boundary valuations; exact interval TWR is N/A."
@@ -215,9 +255,12 @@ def _interval_flows(ledger: ExternalFlowLedger, start: pd.Timestamp, end: pd.Tim
 
 
 def _interval_result(previous: dict, current: dict, ledger: ExternalFlowLedger,
-                     calendar: ObservationCalendar, issues: list[tuple[str, str, str]] | None) -> dict:
+                     calendar: ObservationCalendar, issues: list[tuple[str, str, str]] | None, *,
+                     policy_start: pd.Timestamp | None) -> dict:
     start, end = _timestamp(previous["fetched_at_kst"]), _timestamp(current["fetched_at_kst"])
-    status, start_flow, end_flow, reason, flow_issue = _interval_flows(ledger, start, end)
+    policy_covered = policy_start is not None and policy_start <= start < end
+    status, start_flow, end_flow, reason, flow_issue = _interval_flows(ledger, start, end,
+                                                                     policy_covered=policy_covered)
     result = {
         "run_date": current["run_date"], "interval_start": start.isoformat(), "interval_end": end.isoformat(),
         "flow_status": status, "start_flow_krw": None if start_flow is None else float(start_flow),
@@ -225,6 +268,7 @@ def _interval_result(previous: dict, current: dict, ledger: ExternalFlowLedger,
         "return_valid": False, "reason": reason, "twr_index": None, "drawdown_pct": None,
         "interval_return": None, "interval_days": (end - start) / pd.Timedelta(days=1),
         "calendar_days": (end.date() - start.date()).days, "gap_warning": "",
+        "flow_policy_covered": policy_covered,
     }
     if end <= start:
         result["reason"] = "Non-increasing observation timestamps; interval TWR is N/A."
@@ -267,7 +311,8 @@ def _interval_result(previous: dict, current: dict, ledger: ExternalFlowLedger,
     if not math.isfinite(interval_return):
         result["reason"] = "Non-finite return."
         return result
-    result.update(interval_return=interval_return, return_valid=True, _growth=terminal / capital)
+    result.update(interval_return=interval_return, return_valid=status in VERIFIED_FLOW_STATUSES,
+                  _growth=terminal / capital)
     if result["calendar_days"] == 1:
         result["daily_return"] = interval_return  # Compatibility: strictly one KST calendar day only.
     return result
@@ -280,7 +325,8 @@ def interval_volatility(curve: pd.DataFrame) -> tuple[pd.Series, dict]:
     stationary increments assumed), not a model for unobserved daily paths.
     Invalid returns may be excluded, but their interval durations may not be.
     """
-    returns = pd.to_numeric(curve["interval_return"], errors="coerce").where(curve["return_valid"])
+    computable = curve.get("return_computable", curve["return_valid"])
+    returns = pd.to_numeric(curve["interval_return"], errors="coerce").where(computable)
     durations = pd.to_numeric(curve["interval_days"].iloc[1:], errors="coerce")
     interval_days = None
     reason = ""
@@ -305,7 +351,8 @@ def interval_volatility(curve: pd.DataFrame) -> tuple[pd.Series, dict]:
         "volatility_valid_return_count": int(returns.count()),
         "volatility_annualization_days": 365.25,
         "volatility_interval_days": interval_days,
-        "volatility_convention": VOLATILITY_CONVENTION,
+        "volatility_convention": (VOLATILITY_CONVENTION.replace("verified interval", "computable interval")
+                                  if "return_computable" in curve else VOLATILITY_CONVENTION),
         "volatility_unavailable_reason": reason or None,
     }
 
@@ -313,12 +360,21 @@ def interval_volatility(curve: pd.DataFrame) -> tuple[pd.Series, dict]:
 def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date: str | None = None,
                   end_date: str | None = None, rejected_records: bool = False,
                   calendar: ObservationCalendar | None = None,
-                  issues: list[tuple[str, str, str]] | None = None) -> tuple[pd.DataFrame, dict]:
+                  issues: list[tuple[str, str, str]] | None = None,
+                  flow_policy: OperatorFlowPolicy | None = None) -> tuple[pd.DataFrame, dict]:
     """Keep later valid returns, but never restart/link an index after an invalid interval."""
     calendar = calendar if calendar is not None else load_observation_calendar()
     rows = []
     reasons = list(ledger.warnings) + list(calendar.warnings)
     observations = daily.to_dict("records")
+    anchor = None
+    policy_start = None
+    if flow_policy is not None:
+        anchor = next((i for i, observation in enumerate(observations) if flow_policy.matches(observation)), None)
+        if anchor is not None:
+            policy_start = pd.Timestamp(flow_policy.effective_from_kst)
+        else:
+            reasons.append("The effective KRW flow policy observation is absent or superseded in this selection.")
     if len(observations) < 2:
         reasons.append("At least two validated broker observations are required.")
     endpoints_valid = bool(observations)
@@ -334,14 +390,16 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
             "start_flow_krw": None, "end_flow_krw": None, "daily_return": None, "return_valid": False,
             "reason": "Opening valuation; no return interval.", "twr_index": 100.0, "drawdown_pct": 0.0,
             "interval_return": None, "interval_days": None, "calendar_days": None, "gap_warning": "",
+            "flow_policy_covered": False, "return_computable": False, "return_provenance": "baseline",
         })
     index, peak = Fraction(100), Fraction(100)
     chain_valid = endpoints_valid and not rejected_records
     if not chain_valid and rows:
         rows[0].update(twr_index=None, drawdown_pct=None)
-    for previous, current in zip(observations, observations[1:]):
+    for i, (previous, current) in enumerate(zip(observations, observations[1:])):
         try:
-            row = _interval_result(previous, current, ledger, calendar, issues)
+            row = _interval_result(previous, current, ledger, calendar, issues,
+                                   policy_start=policy_start if anchor is not None and i >= anchor else None)
         except (ValueError, TypeError, OverflowError, ZeroDivisionError):
             row = dict.fromkeys(CURVE_COLUMNS)
             row.update(run_date=current["run_date"], flow_status="unknown", return_valid=False,
@@ -350,7 +408,12 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
         if rejected_records:
             row.update(daily_return=None, interval_return=None, return_valid=False,
                        reason="Rejected broker records require reconciliation before TWR validation.")
-        if not row["return_valid"]:
+            growth = None
+        computable = growth is not None
+        if flow_policy is not None:
+            row.update(flow_policy_covered=row.get("flow_policy_covered", False), return_computable=computable,
+                       return_provenance=row["flow_status"] if computable else "unavailable")
+        if not computable:
             chain_valid = False
             reasons.append(f"{pd.Timestamp(current['run_date']):%Y-%m-%d}: {row['reason']}")
         if chain_valid:
@@ -367,28 +430,53 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
                 row.update(twr_index=None, drawdown_pct=None)
                 reasons.append("TWR index exceeds finite numeric range; full-period TWR is N/A.")
         rows.append(row)
-    curve = pd.DataFrame(rows, columns=CURVE_COLUMNS)
-    returns = pd.to_numeric(curve["interval_return"], errors="coerce").dropna()
+    columns = CURVE_COLUMNS if flow_policy is None else CURVE_COLUMNS + OPERATOR_CURVE_COLUMNS
+    curve = pd.DataFrame(rows, columns=columns)
     complete = bool(chain_valid and len(observations) >= 2)
     statuses = curve["flow_status"].iloc[1:].tolist()
     flow_status = "unknown"
-    if statuses and "unknown" not in statuses and endpoints_valid and not rejected_records:
+    if statuses and VERIFIED_FLOW_STATUSES.issuperset(statuses) and endpoints_valid and not rejected_records:
         flow_status = "verified_nonzero" if "verified_nonzero" in statuses else "verified_zero"
     _, volatility_metrics = interval_volatility(curve)
     summary = {
         "report_kind": "krw_time_weighted_return",
-        "observation_calendar_policy": "explicit_verified_kst_dates_v1", "returns_validated": complete,
+        "observation_calendar_policy": "explicit_verified_kst_dates_v1",
+        "returns_validated": complete and all(curve["return_valid"].iloc[1:]),
         "external_cash_flow_completeness": flow_status, "timing_convention": TIMING_CONVENTION,
         "cumulative_return_pct": float((index / 100 - 1) * 100) if complete else None,
         "max_drawdown_pct": float(curve["drawdown_pct"].min()) if complete else None,
         **volatility_metrics,
         "volatility_scope": "full_period" if complete else "valid_returns_only_incomplete_period",
-        "valid_interval_return_count": len(returns),
+        "valid_interval_return_count": int(curve["return_valid"].sum()),
         "expected_interval_return_count": max(len(observations) - 1, 0),
-        "valid_daily_return_count": int(curve["daily_return"].notna().sum()),
+        "valid_daily_return_count": int(curve["daily_return"].where(curve["return_valid"]).notna().sum()),
         "expected_daily_return_count": int((curve["calendar_days"] == 1).sum()),
         "observation_gap_warnings": curve["gap_warning"].dropna().loc[lambda values: values != ""].tolist(),
         "twr_unavailable_reasons": list(dict.fromkeys(reasons)),
     }
+    if flow_policy is not None:
+        summary.update(_operator_summary(curve, flow_policy, anchor is not None, ledger.initialized, complete))
     summary["cash_flow_adjusted_return_pct"] = summary["cumulative_return_pct"]
     return curve, summary
+
+
+def _operator_summary(curve, policy, anchor_selected, ledger_initialized, complete):
+    counts = curve["return_provenance"].iloc[1:].value_counts()
+    covered = curve.loc[curve["flow_policy_covered"].eq(True)]
+    return {
+        "flow_policy": {
+            "version": OPERATOR_FLOW_POLICY,
+            "effective_from_run_id": policy.effective_from_run_id,
+            "effective_from_kst": policy.effective_from_kst,
+            "effective_observation_selected": anchor_selected,
+            "ledger_initialized": ledger_initialized,
+            "first_covered_interval_start": None if covered.empty else covered["interval_start"].iloc[0],
+            "last_covered_interval_end": None if covered.empty else covered["interval_end"].iloc[-1],
+            "covered_interval_count": len(covered),
+        },
+        "returns_computable": complete,
+        "interval_return_counts": {
+            status: int(counts.get(status, 0))
+            for status in sorted(VERIFIED_FLOW_STATUSES | ASSUMED_FLOW_STATUSES | {"unavailable"})
+        },
+    }
