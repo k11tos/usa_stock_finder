@@ -18,7 +18,7 @@ from tempfile import NamedTemporaryFile
 
 from tools.broker_equity import KST
 from tools.krw_twr import CALENDAR_HEADERS, load_observation_calendar
-from tools.reviewed_csv import READ_FLAGS, replace_csv, writer_lock
+from tools.reviewed_csv import LOCK_TIMEOUT, READ_FLAGS, replace_csv, writer_lock
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 POLICY_FIELDS = {
@@ -178,7 +178,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         rows = _planned_rows(args.policy, _iso_date(args.start), _iso_date(args.end))
-        with writer_lock(args.calendar, "Calendar") if args.apply else nullcontext():
+        lock = writer_lock(args.calendar, "Calendar", timeout=LOCK_TIMEOUT) if args.apply else nullcontext()
+        with lock:
             additions, no_ops, conflicts = _update(args.calendar, rows, args.apply)
     except (OSError, ValueError) as exc:
         if isinstance(exc, OSError):

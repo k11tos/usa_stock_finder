@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import csv
-import fcntl
 import io
 import json
 import math
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from fractions import Fraction
@@ -14,6 +14,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+
+if __package__:
+    from .reviewed_csv import lock_shared
+else:
+    from reviewed_csv import lock_shared
 
 BROKER_EQUITY_PATH = Path("data/live/broker_equity_snapshots.csv")
 KST = ZoneInfo("Asia/Seoul")
@@ -127,19 +132,26 @@ def load_broker_equity(start_date: str | None = None, end_date: str | None = Non
     tied on fetch time use run ID as a deterministic tie-break, with a warning.
     The original CSV is retained even when validation fails.
     """
+    with locked_broker_equity(start_date, end_date, as_of=as_of) as result:
+        return result
+
+
+@contextmanager
+def locked_broker_equity(start_date=None, end_date=None, *, as_of=None, timeout=None):
+    """Hold snapshot selection stable while readers open calendar and ledger."""
     result = BrokerEquityData(pd.DataFrame(columns=HEADERS), "", [])
-    try:
-        with BROKER_EQUITY_PATH.open("rb") as file_obj:
-            # The first writer may have created an empty file while holding LOCK_EX.
-            fcntl.flock(file_obj, fcntl.LOCK_SH)
+    with ExitStack() as stack:
+        try:
+            file_obj = stack.enter_context(BROKER_EQUITY_PATH.open("rb"))
+            lock_shared(file_obj, timeout=timeout)
             content = file_obj.read()
-    except FileNotFoundError:
-        result.warnings.append("Broker KRW snapshot CSV is missing or empty; no fallback source used.")
-        return result
-    except OSError:
-        result.warnings.append("Broker KRW snapshot CSV is unavailable or unreadable; no fallback source used.")
-        return result
-    return parse_broker_equity(content, start_date, end_date, as_of=as_of)
+        except FileNotFoundError:
+            result.warnings.append("Broker KRW snapshot CSV is missing or empty; no fallback source used.")
+        except OSError:
+            result.warnings.append("Broker KRW snapshot CSV is unavailable or unreadable; no fallback source used.")
+        else:
+            result = parse_broker_equity(content, start_date, end_date, as_of=as_of)
+        yield result
 
 
 def parse_broker_equity(content: bytes, start_date: str | None = None, end_date: str | None = None,
