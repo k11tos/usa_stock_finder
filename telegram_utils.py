@@ -42,6 +42,8 @@ def build_performance_summary_message(summary: dict, report_url: str | None) -> 
         ]
         if summary.get("returns_validated") is True:
             lines[1] = f"투자 수익률 (TWR): {_format_pct(summary.get('cumulative_return_pct'))}"
+        elif summary.get("returns_computable") is True:
+            lines[1] = "투자 수익률 (TWR): N/A (운영자 가정으로 계산, 독립 검증 미완료)"
         elif summary.get("external_cash_flow_completeness", "unknown") != "unknown":
             lines[1] = "투자 수익률 (TWR): N/A (평가 구간 또는 현금흐름 시점 검증 불충분)"
         if report_url:
