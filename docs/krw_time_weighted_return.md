@@ -329,6 +329,38 @@ stale TWR artifacts; legacy USD calculations are unchanged.
 Candidate selection, buy/sell decisions, sizing and notification ordering are
 unchanged. Tests use synthetic data only; no broker queries or notifications.
 
+### Dashboard periods and printing
+
+`ALL` opens by default and uses the full report's selected observations and requested CLI endpoints, if supplied.
+`1W` starts seven calendar days before the latest selected KST observation. `1M` and `3M` subtract one or
+three calendar months, using the last day of the target month when needed. `YTD` starts on January 1 KST.
+These windows include both requested dates and end on the latest selected observation. Report generation and
+snapshot selection determine the available dates. The dashboard shows the requested dates, actual observation
+dates and exact opening and closing timestamps. The top card always shows the latest selected broker valuation
+and its change versus the previous actual broker observation, even if that previous observation falls outside
+the active window.
+
+The opening valuation is the first actual observation on or after the requested start. Leading dates verified
+as closed in the collector calendar move the opening to the first collection. Other uncovered leading dates
+are labeled as short history. Returns for that window cover the displayed actual dates and require at least
+two observations. Within the actual interval, a missing scheduled observation or unavailable flow interval
+breaks the chain. Full-window returns and comparisons are then unavailable, and only the uninterrupted prefix
+from that window's opening can be displayed. An independently selected later window can open after an earlier
+gap. Its index starts at 100 and its first trading interval uses the two actual selected observation boundaries.
+The existing assumption policy uses its original selected cutover identity even when a shorter window starts
+later. MDD and closing drawdown use the rebased index and its running peak. CAGR and mixed-duration volatility
+retain their existing availability rules.
+
+Each window uses aligned adjusted ETF closes and historical USD/KRW values at its own endpoints and checks the
+existing quote-age limit throughout the window. Excess is portfolio TWR minus benchmark return in percentage
+points. Report generation fetches and aligns each needed historical series once. Offline regeneration keeps
+benchmark and excess returns unavailable. The full-report CSVs, summary JSON, Markdown, and chart filenames
+remain available from the existing private report. The static HTML precomputes the shorter windows and embeds
+the charts for distinct observation ranges. Windows with identical results share chart markup. This adds some
+generation time and HTML bytes while keeping shorter-period views within the same published report revision.
+Selection uses native radio controls and CSS, with no browser script or extra request. Printing uses A4 and the
+active window, with a compact chart layout. The chart section includes only plots with data.
+
 ## Safe operational verification
 
 Keep `legacy_usd` as the default and keep existing operational outputs. Do not

@@ -361,16 +361,18 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
                   end_date: str | None = None, rejected_records: bool = False,
                   calendar: ObservationCalendar | None = None,
                   issues: list[tuple[str, str, str]] | None = None,
-                  flow_policy: OperatorFlowPolicy | None = None) -> tuple[pd.DataFrame, dict]:
-    """Keep later valid returns, but never restart/link an index after an invalid interval."""
+                  flow_policy: OperatorFlowPolicy | None = None,
+                  observation_start: int = 0) -> tuple[pd.DataFrame, dict]:
+    """Rebase at the selected opening while resolving the policy against the original selection."""
     calendar = calendar if calendar is not None else load_observation_calendar()
     rows = []
     reasons = list(ledger.warnings) + list(calendar.warnings)
-    observations = daily.to_dict("records")
+    observations = daily.iloc[observation_start:].to_dict("records")
     anchor = None
     policy_start = None
     if flow_policy is not None:
-        anchor = next((i for i, observation in enumerate(observations) if flow_policy.matches(observation)), None)
+        anchor = next((i - observation_start for i, observation in enumerate(daily.to_dict("records"))
+                       if flow_policy.matches(observation)), None)
         if anchor is not None:
             policy_start = pd.Timestamp(flow_policy.effective_from_kst)
         else:

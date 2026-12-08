@@ -18,7 +18,9 @@ from performance_report_runner import run_performance_report_safely
 from tools import krw_benchmarks, performance_report
 from tools.krw_dashboard import write_unavailable_dashboard
 from tools.broker_equity import HEADERS, load_broker_equity
-from tools.krw_twr import FLOW_HEADERS, OperatorFlowPolicy, calculate_twr, load_external_flow_ledger
+from tools.krw_periods import period_windows
+from tools.krw_twr import (CALENDAR_HEADERS, FLOW_HEADERS, ObservationCalendar, OperatorFlowPolicy,
+                           calculate_twr, load_external_flow_ledger)
 
 
 @pytest.fixture
@@ -145,7 +147,7 @@ class CheckedHTML(HTMLParser):
         self.resources = []
 
     def handle_starttag(self, tag, attrs):
-        if tag not in {"meta", "img"}:
+        if tag not in {"meta", "img", "input"}:
             self.stack.append(tag)
         for key, value in attrs:
             if key in {"src", "href"}:
@@ -295,7 +297,11 @@ def test_invalid_new_data_publishes_diagnostics_and_returns_failure(scenario, mo
     assert summary["report_status"] == "invalid" and summary["error"]
     assert summary["cumulative_return_pct"] is None and summary["max_drawdown_pct"] is None
     assert summary["excess_return_vs_SPY"] is None and summary["data_quality_warnings"]
-    fetch.assert_not_called()
+    if failure == "requested_boundary":
+        # ALL still fails closed. A separately scoped window can use the available dates.
+        assert fetch.call_count == 3
+    else:
+        fetch.assert_not_called()
     assert old_history == (Path(args.output) / "history/stage5/performance_summary.json").read_bytes()
     # The optional daily runner must propagate the failure without affecting trading orchestration.
     monkeypatch.setenv("PERFORMANCE_REPORT_ENABLED", "true")
@@ -393,6 +399,116 @@ def _dashboard_fixtures(scenario, tmp_path):
     return output
 
 
+PERIOD_EXPECTED = {
+    # Opening date, portfolio return, MDD, current drawdown, SPY KRW, excess vs SPY.
+    "ALL": ("2025-11-28", -34, -67, -67, 32, -66),
+    "3M": ("2025-12-03", -67, -67, -67, 100 / 7, -67 - 100 / 7),
+    "YTD": ("2026-01-02", -34, -34, -34, 0, -34),
+    "1M": ("2026-02-03", -17.5, -17.5, -17.5, -100 / 121, -17.5 + 100 / 121),
+    "1W": ("2026-02-24", -1, -10, -10, 10, -11),
+}
+
+
+def _period_fixture(scenario, *, missing_interval=False):
+    args, quotes, equity_path, ledger_path = scenario
+    dates = pd.to_datetime([period[0] for period in PERIOD_EXPECTED.values()] + ["2026-02-27", "2026-03-03"])
+    equity = [100, 200, 150, 120, 100, 110, 99]
+    scale = 1_000_000
+    stamps = dates.strftime("%Y-%m-%dT16:00:00+09:00")
+    write_csv(equity_path, HEADERS, [
+        snapshot(i, value * scale, run_date=date.date().isoformat(), fetched_at_kst=timestamp)
+        for i, (date, timestamp, value) in enumerate(zip(dates, stamps, equity), start=1)
+    ])
+    write_csv(equity_path.with_name("krw_observation_calendar.csv"), CALENDAR_HEADERS, [
+        {"date": date.date().isoformat(), "collection": "scheduled" if date in dates else "closed",
+         "verification_status": "verified", "source": "synthetic calendar", "description": "test schedule"}
+        for date in pd.date_range(dates.min(), dates.max())
+    ])
+    rows = [attestation(i, interval_start=start, interval_end=end)
+            for i, (start, end) in enumerate(zip(stamps, stamps[1:]), start=2) if not (missing_interval and i == 5)]
+    rows.append(flow(50 * scale, day=3, interval_start=stamps[1], interval_end=stamps[2], effective_at=stamps[2]))
+    write_csv(ledger_path, FLOW_HEADERS, rows)
+    quote_dates = dates - pd.Timedelta(days=1)
+    quotes.update({"SPY": pd.Series([100, 105, 110, 121, 100, 110, 110], index=quote_dates),
+                   "IWM": pd.Series(100., index=quote_dates),
+                   "KRW=X": pd.Series([1000, 1100, 1200, 1100, 1200, 1200, 1200], index=quote_dates)})
+    return args
+
+
+@pytest.mark.parametrize("history", ["complete", "gap", "stale_quote"])
+def test_period_recalculation_and_single_aligned_quote_fetch(scenario, monkeypatch, history):
+    args = _period_fixture(scenario, missing_interval=history == "gap")
+    quotes = scenario[1]
+    if history == "stale_quote":
+        # The opening reference is five UTC calendar days old. All later windows have eligible prices.
+        quotes["SPY"].index = quotes["SPY"].index.where(
+            quotes["SPY"].index != quotes["SPY"].index[0], pd.Timestamp("2025-11-23"),
+        )
+    fetch = MagicMock(side_effect=lambda symbol, *_: quotes[symbol])
+    monkeypatch.setattr(krw_benchmarks, "fetch_series", fetch)
+    render = MagicMock(wraps=performance_report.write_dashboard)
+    monkeypatch.setattr(performance_report, "write_dashboard", render)
+    plot = MagicMock(wraps=performance_report._embedded_period_charts)  # pylint: disable=protected-access
+    monkeypatch.setattr(performance_report, "_embedded_period_charts", plot)
+    assert performance_report.build_report(args) is (history != "gap")
+    assert [call.args[0] for call in fetch.call_args_list] == ["KRW=X", "SPY", "IWM"]
+    periods = render.call_args.args[2]
+    for name, (opening, twr, mdd, current, spy, excess) in PERIOD_EXPECTED.items():
+        summary, charts, _ = periods[name]
+        assert summary["start_date"] == opening and summary["end_date"] == "2026-03-03"
+        assert summary["opening_observation_kst"] == opening + "T16:00:00+09:00"
+        assert summary["latest_equity_krw"] == 99_000_000 and summary["equity_change_krw"] == -11_000_000
+        assert summary["annualized_volatility_pct"] is None and summary["cagr_pct"] is None
+        if history == "gap" and name != "1W":
+            assert summary["cumulative_return_pct"] is None and summary["max_drawdown_pct"] is None
+            if name == "1M":
+                assert summary["continuous_prefix"] is None and "cumulative_return.png" not in charts
+            else:
+                assert summary["continuous_prefix"]["end_date"] == "2026-02-03"
+            assert "excess_return.png" not in charts
+            continue
+        assert summary["cumulative_return_pct"] == pytest.approx(twr)
+        assert summary["max_drawdown_pct"] == pytest.approx(mdd)
+        assert summary["current_drawdown_pct"] == pytest.approx(current)
+        if history == "stale_quote" and name == "ALL":
+            assert summary["cumulative_return_SPY_pct"] is None and summary["excess_return_vs_SPY"] is None
+        else:
+            assert summary["cumulative_return_SPY_pct"] == pytest.approx(spy)
+            assert summary["excess_return_vs_SPY"] == pytest.approx(excess)
+    weekly_curve = plot.call_args_list[0].args[1]
+    assert weekly_curve["twr_index"].tolist() == [100, 110, 99]
+    assert weekly_curve["drawdown_pct"].tolist() == [0, 0, -10]
+    ytd = periods["YTD"][0]
+    assert (ytd["requested_start_date"], ytd["period_coverage"]) == ("2026-01-01", "closed_start")
+
+
+def test_period_dates_for_month_end_weekend_and_missing_history():
+    dates = pd.Series(pd.to_datetime(["2026-02-02", "2026-02-28", "2026-03-26", "2026-03-31"]))
+    calendar = ObservationCalendar({"2026-03-24": "closed", "2026-03-25": "closed"})
+    windows = {name: (offset, window) for name, offset, window in period_windows(dates, calendar)}
+    assert windows["1W"] == (2, {"requested_start_date": "2026-03-24", "requested_end_date": "2026-03-31",
+                                  "period_coverage": "closed_start"})
+    assert windows["1M"][0] == 1 and windows["1M"][1]["requested_start_date"] == "2026-02-28"
+    assert windows["3M"][1]["requested_start_date"] == "2025-12-31"
+    assert windows["YTD"][1]["period_coverage"] == "short_history"
+
+
+def test_scoped_window_uses_original_policy_cutover_selection(scenario):
+    _, _, _, ledger_path = scenario
+    daily = load_broker_equity().daily
+    opening = daily.iloc[0]
+    ledger = load_external_flow_ledger(ledger_path)
+    ledger.intervals.clear()
+    for run_id, available in ((opening["run_id"], True), ("superseded-run", False)):
+        policy = OperatorFlowPolicy(run_id, opening["fetched_at_kst"])
+        curve, metrics = calculate_twr(daily, ledger, flow_policy=policy, observation_start=1)
+        assert metrics["flow_policy"]["effective_observation_selected"] is available
+        assert metrics["returns_computable"] is available and metrics["returns_validated"] is False
+        assert curve["return_provenance"].tolist() == ["baseline", "assumed_zero" if available else "unavailable"]
+        if available:
+            assert curve["twr_index"].tolist() == [100, 90]
+
+
 def test_dashboard_mobile_and_desktop_chromium(scenario, tmp_path, monkeypatch):
     browser = shutil.which("chromium") or shutil.which("google-chrome")
     node = shutil.which("node")
@@ -403,10 +519,32 @@ def test_dashboard_mobile_and_desktop_chromium(scenario, tmp_path, monkeypatch):
         pytest.skip("Chromium and Node.js Playwright are required for the dashboard regression.")
     monkeypatch.setenv("KRW_FLOW_ORIGIN", "https://flows.test")
     output = _dashboard_fixtures(scenario, tmp_path)
+    args = _period_fixture(scenario)
+    del args.krw_inputs
+    observed = load_broker_equity().daily.iloc[-1]
+    args.scheduled_report = {
+        "report_id": "synthetic-period-report", "run_id": observed["run_id"],
+        "observation_date": "2026-03-03", "freshness": "current_new", "fetched_at_kst": observed["fetched_at_kst"],
+    }
+    args.output = output / "normal"
+    assert performance_report.build_report(args)
+    args = _period_fixture(scenario, missing_interval=True)
+    args.output = output / "period-gap"
+    assert not performance_report.build_report(args)
+    del args.scheduled_report
+    write_csv(scenario[2], HEADERS, [snapshot(3, 1_440_000)])
+    args.output = output / "short"
+    assert not performance_report.build_report(args)
     script = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { chromium } = require('playwright');
+
+async function printA4(page, path, minPages, maxPages) {
+  const pdf = await page.pdf({ path, preferCSSPageSize: true });
+  const pages = [...pdf.toString('latin1').matchAll(/\/Type \/Page\b/g)].length;
+  assert.ok(pages >= minPages && pages <= maxPages, `${path} produced ${pages} pages`);
+}
 
 async function checkDashboard() {
   const browser = await chromium.launch({ executablePath: process.argv[1], args: ['--no-sandbox'] });
@@ -459,6 +597,68 @@ async function checkDashboard() {
           await page.locator('details summary').click();
         }
         await page.screenshot({ path: folder + '/dashboard-' + width + '.png', fullPage: true });
+      }
+      await page.close();
+    }
+    for (const width of [390, 1440]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 },
+        isMobile: width === 390, hasTouch: width === 390 });
+      const requests = [];
+      const base = process.argv[2];
+      const origin = 'https://dashboard.test';
+      await page.route('http*://**/*', route => {
+        const url = new URL(route.request().url());
+        requests.push(url.href);
+        if (url.origin !== origin) return route.abort();
+        const path = base + url.pathname;
+        return fs.existsSync(path) ? route.fulfill({ path }) : route.abort();
+      });
+      await page.goto(origin + '/normal/index.html');
+      const expected = {
+        ALL: ['-34.00%', '-67.00%', '-67.00%', '+32.00%', '-66.00%p'],
+        YTD: ['-34.00%', '-34.00%', '-34.00%', '0.00%', '-34.00%p'],
+        '3M': ['-67.00%', '-67.00%', '-67.00%', '+14.29%', '-81.29%p'],
+        '1M': ['-17.50%', '-17.50%', '-17.50%', '-0.83%', '-16.67%p'],
+        '1W': ['-1.00%', '-10.00%', '-10.00%', '+10.00%', '-11.00%p'],
+      };
+      const charts = page.locator('.chart-section:visible img');
+      const equity = await page.locator('.hero').innerText();
+      assert.equal(await page.getByRole('radio', { name: 'ALL' }).isChecked(), true);
+      const allChart = await charts.nth(1).getAttribute('src');
+      if (width === 1440) await printA4(page, base + '/normal/report.pdf', 2, 3);
+      const initialRequests = requests.slice();
+      assert.ok(initialRequests.every(url => url.startsWith(origin)));
+      await page.getByRole('radio', { name: 'ALL' }).focus();
+      await page.keyboard.press('ArrowLeft');
+      assert.equal(await page.getByRole('radio', { name: 'YTD' }).isChecked(), true);
+      for (const [name, values] of Object.entries(expected)) {
+        const label = page.locator('label.period-label').filter({ hasText: new RegExp('^' + name + '$') });
+        if (width === 390) await label.tap();
+        else await label.click();
+        assert.equal(await page.getByRole('radio', { name }).isChecked(), true);
+        assert.deepEqual(await page.locator('.metrics:visible dd').allTextContents(), values.slice(0, 3));
+        assert.deepEqual(await page.getByRole('row', { name: /^SPY/ }).locator('td').allTextContents(), values.slice(3));
+        assert.equal(await page.locator('.hero').innerText(), equity);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+        assert.equal(await charts.count(), 4);
+        assert.ok(await charts.evaluateAll(images => images.every(i => i.complete && i.naturalWidth >= 700)));
+        if (name !== 'ALL') assert.notEqual(await charts.nth(1).getAttribute('src'), allChart);
+      }
+      assert.deepEqual(requests, initialRequests);
+      await page.locator('details summary').click();
+      const csv = page.getByRole('link', { name: '구간 검증 및 수익률 CSV' });
+      assert.equal(await csv.getAttribute('href'), 'twr_curve.csv');
+      assert.ok(fs.existsSync(base + '/normal/twr_curve.csv'));
+      await page.locator('details summary').click();
+      await page.screenshot({ path: base + '/normal/weekly-' + width + '.png', fullPage: true });
+      if (width === 1440) {
+        await printA4(page, base + '/normal/weekly.pdf', 2, 3);
+        for (const [state, chartCount] of [['short', 1], ['period-gap', 3], ['failed', 0]]) {
+          await page.goto(origin + '/' + state + '/index.html');
+          assert.equal(await charts.count(), chartCount);
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+          await printA4(page, base + '/' + state + '/report.pdf', 1, state === 'period-gap' ? 3 : 1);
+        }
       }
       await page.close();
     }

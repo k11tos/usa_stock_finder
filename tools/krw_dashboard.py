@@ -5,6 +5,11 @@ from decimal import Decimal
 from html import escape
 from urllib.parse import urlsplit
 
+if __package__:
+    from .krw_periods import PERIODS
+else:
+    from krw_periods import PERIODS
+
 CSS = """
 * { box-sizing: border-box; }
 :root { color: #152b27; background: #edf3f0; font: 16px/1.55 system-ui, sans-serif; }
@@ -32,6 +37,7 @@ dd { margin: 0; font-weight: 650; }
 .notice { padding: .65rem .75rem; background: #fff3da; color: #673b04; border-left: 3px solid #9b5912;
           margin-top: .8rem; font-size: .9rem; }
 .scope { margin-top: .6rem; }
+.scope-times { display: flex; flex-wrap: wrap; column-gap: .75rem; }
 .prefix { border-top: 1px solid #ceddd7; margin-top: .9rem; padding-top: .7rem; }
 .prefix h3 { font-size: 1rem; margin: 0; }
 table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
@@ -45,11 +51,43 @@ figcaption { font-size: .9rem; font-weight: 650; }
 summary { cursor: pointer; font-weight: 650; }
 details p, details ul { margin: .5rem 0; }
 ul { padding-left: 1.25rem; }
+.periods { margin: .85rem 0 0; padding: 0; border: 0; min-width: 0; }
+.periods legend { font-size: .9rem; font-weight: 650; padding: 0; }
+.period-choice { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+.period-label { display: inline-flex; justify-content: center; align-items: center; min-height: 44px;
+                min-width: 44px; padding: 0 .65rem; margin: .25rem .25rem 0 0; cursor: pointer;
+                color: #075a4b; background: #fff; border: 1px solid #9fbcb1; border-radius: .45rem; }
+.period-choice:checked + .period-label { background: #123e35; color: #fff; border-color: #123e35; font-weight: 700; }
+.period-choice:focus-visible + .period-label { outline: 3px solid #13765f; outline-offset: 2px; }
+.period-panel { display: none; }
 @media (max-width: 600px) {
   .state, .charts { grid-template-columns: 1fr; }
   .state > div { display: grid; grid-template-columns: 6rem minmax(0, 1fr); gap: .35rem; }
 }
+@page { size: A4; margin: 12mm; }
+@media print {
+  :root { color: #151f1d; background: #fff; font-size: 10pt; }
+  main { padding: 0; max-width: none; }
+  h1 { font-size: 17pt; }
+  h2 { font-size: 12pt; margin-bottom: .35rem; }
+  h2, h3, figcaption { break-after: avoid; }
+  header a, .period-choice, .period-label { display: none; }
+  .period-choice:checked + .period-label { display: inline; color: inherit; padding: 0; border: 0; }
+  section, details { margin-top: .45rem; padding: .55rem .7rem; border-radius: 0; }
+  section:not(.chart-section), figure, tr, .prefix { break-inside: avoid; }
+  .hero, .hero h2, .hero .muted { background: #fff; color: #152b27; border-color: #ceddd7; }
+  .balance { font-size: 21pt; }
+  .state, .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .state > div { display: block; }
+  .metrics dd { font-size: 12pt; }
+  .charts { display: block; columns: 2; column-gap: 1rem; }
+  figure { margin-bottom: .5rem; }
+  details:not([open]) { display: none; }
+}
 """
+
+PERIOD_CSS = "\n".join(f"#period-{name.lower()}:checked ~ .period-panel.for-{name.lower()} {{ display: block; }}"
+                       for name in PERIODS)
 
 FRESHNESS_LABELS = {
     "current_new": "최신 관측 수집 완료",
@@ -116,7 +154,7 @@ def _page(body):
     return f'''<!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer"><title>원화 포트폴리오 성과</title>
-<style>{CSS}</style></head>
+<style>{CSS}{PERIOD_CSS}</style></head>
 <body><main><header><h1>원화 포트폴리오 성과</h1>{_management_link()}</header>{body}</main></body></html>'''
 
 
@@ -184,10 +222,23 @@ def _performance(summary):
     if summary["start_date"]:
         period = f'{_text(summary["start_date"])} ~ {_text(summary["end_date"])} KST · 실제 관측일 기준'
     requested = ""
-    if any(summary.get(f"requested_{key}") not in (None, summary[key]) for key in ("start_date", "end_date")):
+    if summary.get("requested_start_date") or summary.get("requested_end_date"):
         start = summary.get("requested_start_date") or summary["start_date"]
         end = summary.get("requested_end_date") or summary["end_date"]
-        requested = f'<p class="muted">요청 기간 {_text(start)} ~ {_text(end)} KST</p>'
+        if (start, end) == (summary["start_date"], summary["end_date"]):
+            period = f'요청·실제 기간 {_text(start)} ~ {_text(end)} KST'
+        else:
+            requested = f'<p class="muted">요청 기간 {_text(start)} ~ {_text(end)} KST</p>'
+    coverage = {"closed_start": "요청 시작일 이후 첫 수집일을 시작점으로 사용합니다.",
+                "short_history": "요청 시작일부터 관측이 충분하지 않아 표시된 실제 구간만 계산합니다."}.get(
+                    summary.get("period_coverage"), "")
+    if summary["valid_snapshot_count"] == 1:
+        coverage += " 수익률 계산에는 실제 관측이 최소 두 건 필요합니다."
+    if coverage:
+        requested += f'<p class="muted">{coverage.strip()}</p>'
+    if summary.get("opening_observation_kst"):
+        requested += (f'<p class="muted scope-times"><span>시작 {_text(summary["opening_observation_kst"])}</span>'
+                      f'<span>종료 {_text(summary["latest_observation_kst"])}</span></p>')
     prefix = summary["continuous_prefix"]
     partial = ""
     if not summary["report_returns_available"] and prefix:
@@ -230,7 +281,7 @@ def _state(summary, issue_codes):
         if not issue_codes:
             guidance.append("선택 기간의 시작·종료 관측과 상세 자료의 계산 제외 사유를 확인하세요.")
     notice = f'<p class="notice">{" ".join(guidance)}</p>' if guidance else ""
-    availability = "전체 기간 계산 가능" if summary["report_returns_available"] else "전체 기간 N/A"
+    availability = "선택 구간 계산 가능" if summary["report_returns_available"] else "선택 구간 N/A"
     return f'''<section aria-label="보고서 상태"><dl class="state">
 <div><dt>관측 상태</dt><dd>{FRESHNESS_LABELS[freshness]}</dd></div>
 <div><dt>계산 상태</dt><dd>{availability}</dd></div>
@@ -254,7 +305,7 @@ def _benchmarks(summary):
         if summary.get("benchmark_data_source") == "unavailable":
             notes.append("오프라인 재생성에는 비교용 가격과 환율이 포함되지 않습니다.")
         elif summary["report_returns_available"]:
-            notes.append("N/A 항목의 종가와 환율 기준일을 상세 자료에서 확인하세요.")
+            notes.append("선택 구간에 필요한 종가·환율 또는 포트폴리오 검증 조건을 충족하지 못했습니다.")
         else:
             notes.append("선택 기간 전체의 포트폴리오 수익률을 계산할 수 있어야 비교합니다.")
     note = f'<p class="muted scope">{" ".join(notes)}</p>' if notes else ""
@@ -277,7 +328,7 @@ def _report_details(summary, has_original):
     links = "".join(f'<li><a href="{path}">{label}</a></li>' for path, label in resources.items())
     reasons = "".join(f"<li>{escape(reason)}</li>" for reason in summary["data_quality_warnings"])
     warnings = f"<ul>{reasons}</ul>" if reasons else ""
-    detail = f'''<p>유효 관측 {summary["valid_snapshot_count"]}건 · 검증된 수익률
+    detail = f'''<p>전체 보고서 (ALL) · 유효 관측 {summary["valid_snapshot_count"]}건 · 검증된 수익률
 {summary["valid_interval_return_count"]} / {summary["expected_interval_return_count"]}구간</p>
 <p>시간가중 수익률은 실제 관측 사이의 경계 입출금을 조정해 연결합니다.
 최대 낙폭과 종료 시점 낙폭은 시간가중 수익률 지수를 기준으로 계산합니다.</p>
@@ -288,27 +339,56 @@ def _report_details(summary, has_original):
     return _details(summary, detail)
 
 
-def write_dashboard(output, summary, charts, issue_codes, has_original):
-    """Write a Korean dashboard from the same values as the report JSON."""
-    equity = _won(summary.get("latest_equity_krw"))
-    change = _won(summary.get("equity_change_krw"), signed=True)
+def _chart_section(summary, charts):
+    if not charts:
+        return ""
     charts_html = "".join(
-        f'<figure><figcaption>{CHART_LABELS[name]}</figcaption><img src="charts/{name}"'
-        f' alt="{CHART_LABELS[name]} 그래프"></figure>' for name in charts
+        f'<figure><figcaption>{CHART_LABELS[name]}</figcaption><img src="{source}"'
+        f' alt="{CHART_LABELS[name]} 그래프"></figure>' for name, source in charts.items()
     )
     charts_note = ""
     if "cumulative_return.png" in charts and not summary["report_returns_available"]:
         prefix = summary["continuous_prefix"]
         charts_note = (f'<p class="muted">수익률과 낙폭 그래프는 연속 계산 구간 '
                        f'{_text(prefix["start_date"])} ~ {_text(prefix["end_date"])} KST를 표시합니다.</p>')
+    return (f'<section class="chart-section"><h2>성과 추이</h2>{charts_note}'
+            f'<div class="charts">{charts_html}</div></section>')
+
+
+def _period_selector(periods):
+    choices = []
+    panels = []
+    shared_charts = {}
+    for name in PERIODS:
+        key = name.lower()
+        checked = ' checked' if name == 'ALL' else ''
+        choices.append(f'<input class="period-choice" type="radio" name="period" id="period-{key}"{checked}>'
+                       f'<label class="period-label" for="period-{key}">{name}</label>')
+    for name, (summary, charts, issue_codes) in periods.items():
+        key = f'for-{name.lower()}'
+        panels.append(f'<div class="period-panel {key}">{_state(summary, issue_codes)}'
+                      f'{_performance(summary)}{_benchmarks(summary)}</div>')
+        if id(charts) not in shared_charts:
+            shared_charts[id(charts)] = ([], _chart_section(summary, charts))
+        keys, section = shared_charts[id(charts)]
+        if section:
+            keys.append(key)
+    panels.extend(f'<div class="period-panel {" ".join(keys)}">{section}</div>'
+                  for keys, section in shared_charts.values() if section)
+    return f'<fieldset class="periods"><legend>성과 기간</legend>{"".join(choices + panels)}</fieldset>'
+
+
+def write_dashboard(output, summary, periods, has_original):
+    """Write the ALL view and explicitly selected windows from the same report inputs."""
+    equity = _won(summary.get("latest_equity_krw"))
+    change = _won(summary.get("equity_change_krw"), signed=True)
     observed = summary["latest_observation_kst"]
     timestamp = f'<time datetime="{_text(observed)}">{_text(observed)}</time>' if observed else "N/A"
     body = f'''<section class="hero"><h2>최근 총자산</h2><strong class="balance number">{equity}</strong>
 <p class="muted">관측 시각 (KST) {timestamp}</p>
 <p class="delta">직전 실제 관측 대비 자산 증감 <strong class="number">{change}</strong></p>
 <p class="muted">직전 관측 (KST) {_text(summary["previous_observation_kst"])}</p>
-<p class="muted">자산 증감에는 입출금도 반영될 수 있습니다. 투자 수익률은 아래 성과에서 확인하세요.</p></section>
-{_state(summary, issue_codes)}{_performance(summary)}{_benchmarks(summary)}
-{f'<section><h2>성과 추이</h2>{charts_note}<div class="charts">{charts_html}</div></section>' if charts else ""}
+<p class="muted">총자산과 증감은 표시된 관측 시각 기준입니다. 자산 증감에는 입출금도 반영될 수 있습니다.</p></section>
+{_period_selector(periods)}
 {_report_details(summary, has_original)}'''
     (output / "index.html").write_text(_page(body), encoding="utf-8")

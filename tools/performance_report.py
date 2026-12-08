@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+from base64 import b64encode
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from textwrap import fill
 
@@ -24,8 +26,9 @@ if __package__:
     from .krw_flow_evidence import apply_event_bindings, event_bindings
     from .krw_flow_journal import FlowJournal, require_settled
     from .reviewed_csv import LOCK_TIMEOUT, writer_lock
-    from .krw_benchmarks import compare_benchmarks
+    from .krw_benchmarks import benchmark_quotes, compare_benchmarks
     from .krw_dashboard import write_dashboard
+    from .krw_periods import period_windows
     from .krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
                           ExternalFlowLedger, ObservationCalendar, OperatorFlowPolicy, calculate_twr,
                           interval_volatility, load_external_flow_ledger, load_observation_calendar)
@@ -34,8 +37,9 @@ else:  # Support the existing `python tools/performance_report.py` entry point.
     from krw_flow_evidence import apply_event_bindings, event_bindings
     from krw_flow_journal import FlowJournal, require_settled
     from reviewed_csv import LOCK_TIMEOUT, writer_lock
-    from krw_benchmarks import compare_benchmarks
+    from krw_benchmarks import benchmark_quotes, compare_benchmarks
     from krw_dashboard import write_dashboard
+    from krw_periods import period_windows
     from krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
                          ExternalFlowLedger, ObservationCalendar, OperatorFlowPolicy, calculate_twr,
                          interval_volatility, load_external_flow_ledger, load_observation_calendar)
@@ -532,6 +536,10 @@ def _save_line_chart(
     observations_only: bool = False,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    _render_line_chart(data, output_path, title, y_label, krw=krw, observations_only=observations_only)
+
+
+def _render_line_chart(data, output, title, y_label, *, krw, observations_only):
     fig, ax = plt.subplots(figsize=(6.4, 3.6) if krw else (5.5, 4.5))
     if not data.empty and data.notna().any().any():
         for column in data.columns:
@@ -549,16 +557,21 @@ def _save_line_chart(
     ax.grid(True, alpha=0.3)
     ax.tick_params(labelsize=13 if krw else 11)
     if isinstance(data.index, pd.DatetimeIndex) and len(data.index):
-        positions = np.linspace(0, len(data.index) - 1, min(4, len(data.index)), dtype=int)
-        ax.set_xticks(data.index[positions])
+        tick_count = min(4, len(data.index))
+        first, last = data.index[0], data.index[-1]
+        if krw:
+            # Space date labels by elapsed time so clustered observations cannot overlap labels.
+            ax.set_xticks(pd.date_range(first, last, periods=tick_count).normalize())
+        else:
+            positions = np.linspace(0, len(data.index) - 1, tick_count, dtype=int)
+            ax.set_xticks(data.index[positions])
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
         if krw:
-            first, last = data.index[0], data.index[-1]
             margin = max((last - first) * .05, pd.Timedelta(hours=12))
             ax.set_xlim(first - margin, last + margin)
     fig.autofmt_xdate(rotation=30)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=150)
+    fig.savefig(output, format="png", dpi=110 if isinstance(output, BytesIO) else 150)
     plt.close(fig)
 
 
@@ -600,8 +613,7 @@ def cagr_pct(series: pd.Series, start: pd.Timestamp, end: pd.Timestamp) -> float
     return float((growth ** (365.25 / days) - 1.0) * 100.0)
 
 
-def _write_krw_charts(daily: pd.DataFrame, twr: pd.DataFrame, benchmark_index: pd.DataFrame,
-                      summary: dict, output_dir: Path) -> list[tuple[str, str, bool]]:
+def _krw_charts(daily, twr, benchmark_index, summary):
     """Keep raw assets separate from the uninterrupted validated performance prefix."""
     prefix = twr.set_index("run_date")
     cumulative = prefix[["twr_index"]].rename(columns={"twr_index": "Portfolio TWR (KRW)"})
@@ -632,17 +644,33 @@ def _write_krw_charts(daily: pd.DataFrame, twr: pd.DataFrame, benchmark_index: p
     ]
     counts = summary.get("interval_return_counts", {})
     prefix_assumed = (summary["continuous_prefix"] or {}).get("assumed_interval_count", 0)
-    results = []
     for name, data, title, label in charts:
         uses_assumptions = (any(counts.get(status) for status in ASSUMED_FLOW_STATUSES)
                             if name == VOLATILITY_CHART else prefix_assumed and name != RAW_KRW_CHART)
         if uses_assumptions:
             title += " · Operator assumptions apply"
+        usable_points = int(data.notna().any(axis=1).sum())
+        yield name, data, title, label, usable_points >= (2 if name == VOLATILITY_CHART else 1)
+
+
+def _write_krw_charts(daily, twr, benchmark_index, summary, output_dir):
+    results = []
+    for name, data, title, label, visible in _krw_charts(daily, twr, benchmark_index, summary):
         _save_line_chart(data, output_dir / "charts" / name, title, label, krw=True,
                          observations_only=name in {RAW_KRW_CHART, VOLATILITY_CHART})
-        usable_points = int(data.notna().any(axis=1).sum())
-        results.append((name, title, usable_points >= (2 if name == VOLATILITY_CHART else 1)))
+        results.append((name, title, visible))
     return results
+
+
+def _embedded_period_charts(daily, curve, benchmark_index, summary):
+    charts = {}
+    for name, data, title, label, visible in _krw_charts(daily, curve, benchmark_index, summary):
+        if visible:
+            with BytesIO() as image:
+                _render_line_chart(data, image, title, label, krw=True,
+                                   observations_only=name in {RAW_KRW_CHART, VOLATILITY_CHART})
+                charts[name] = "data:image/png;base64," + b64encode(image.getvalue()).decode("ascii")
+    return charts
 
 @dataclass
 class KrwReportInputs:
@@ -714,11 +742,12 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
     }
     _add_dashboard_metrics(summary, daily, identity)
     operator_report = getattr(args, "operator_report", None)
+    quotes = benchmark_quotes(daily)
     # Only the scheduled consumer opts into assumption-based TWR for excess returns.
     assumed_comparison = identity is not None and summary.get("returns_computable", False)
     benchmark_index, benchmark_curve, benchmark_metrics, benchmark_warnings = compare_benchmarks(
         daily, twr, args.benchmarks, summary["returns_validated"], offline=operator_report is not None,
-        operator_returns_computable=assumed_comparison,
+        operator_returns_computable=assumed_comparison, quotes=quotes,
     )
     if not summary["returns_validated"] and "available" in benchmark_metrics["benchmark_status"].values():
         summary["benchmark_excess_evidence"] = "operator_assumed"
@@ -813,10 +842,50 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
     issue_codes = {code for code, _, _ in issues}
     if rejected:
         issue_codes.add("snapshot_rejected")
-    write_dashboard(output_dir, summary, [name for name, _, visible in charts if visible],
-                    issue_codes, loaded.original_csv_bytes is not None)
+    chart_sources = {name: f"charts/{name}" for name, _, visible in charts if visible}
+    periods = _dashboard_periods(inputs, rejected, summary, chart_sources, issue_codes, quotes)
+    write_dashboard(output_dir, summary, periods, loaded.original_csv_bytes is not None)
     _publish_report_bundles(output_dir, args)
     return summary["returns_validated"]
+
+
+def _dashboard_periods(inputs, rejected, report, charts, issue_codes, quotes):
+    daily = inputs.observations.daily
+    opening = None if daily.empty else daily.iloc[0]["fetched_at_kst"]
+    periods = {"ALL": ({**report, "opening_observation_kst": opening}, charts, issue_codes)}
+    cached = {}
+    if daily.empty or (report["requested_start_date"] is None and report["requested_end_date"] is None):
+        cached[0] = periods["ALL"]
+    for name, offset, requested in period_windows(daily["run_date"], inputs.calendar):
+        if offset not in cached:
+            cached[offset] = _dashboard_window(inputs, offset, rejected, report, quotes)
+        metrics, window_charts, window_issues = cached[offset]
+        periods[name] = ({**metrics, **requested,
+                          "opening_observation_kst": None if daily.empty else daily.iloc[offset]["fetched_at_kst"]},
+                         window_charts, window_issues)
+    return periods
+
+
+def _dashboard_window(inputs, offset, rejected, report, quotes):
+    daily = inputs.observations.daily
+    selected = daily.iloc[offset:]
+    issues = []
+    curve, metrics = calculate_twr(daily, inputs.ledger, rejected_records=rejected, calendar=inputs.calendar,
+                                   issues=issues, flow_policy=inputs.flow_policy, observation_start=offset)
+    metrics["report_returns_available"] = metrics.get("returns_computable", metrics["returns_validated"])
+    bench_index, _, bench_metrics, _ = compare_benchmarks(
+        selected, curve, report["benchmarks"], metrics["returns_validated"],
+        offline="operator_report" in report,
+        operator_returns_computable="scheduled_report" in report and metrics["report_returns_available"],
+        quotes=quotes,
+    )
+    summary = {**report, **metrics, **bench_metrics, "start_date": selected["run_date"].iloc[0].date().isoformat(),
+               "valid_snapshot_count": len(selected), "benchmark_excess_evidence": (
+                   "operator_assumed" if not metrics["returns_validated"]
+                   and "available" in bench_metrics["benchmark_status"].values() else None
+               )}
+    return (summary, _embedded_period_charts(selected, curve, bench_index, summary),
+            {code for code, _, _ in issues} | ({"snapshot_rejected"} if rejected else set()))
 
 
 
