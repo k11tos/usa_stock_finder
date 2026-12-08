@@ -74,7 +74,7 @@ ul { padding-left: 1.25rem; }
   header a, .period-choice, .period-label { display: none; }
   .period-choice:checked + .period-label { display: inline; color: inherit; padding: 0; border: 0; }
   section, details { margin-top: .45rem; padding: .55rem .7rem; border-radius: 0; }
-  section:not(.chart-section), figure, tr, .prefix { break-inside: avoid; }
+  section, figure, tr, .prefix { break-inside: avoid; }
   .hero, .hero h2, .hero .muted { background: #fff; color: #152b27; border-color: #ceddd7; }
   .balance { font-size: 21pt; }
   .state, .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
