@@ -13,13 +13,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+import pandas as pd
+
 from performance_report_runner import _env_bool, _env_list
 from tools import broker_equity
+from tools.krw_flow_evidence import apply_event_bindings, event_bindings
+from tools.krw_flow_journal import FlowJournal, FlowRecoveryRequired, require_settled
 from tools.krw_twr import DEFAULT_KRW_FLOWS, DEFAULT_OBSERVATION_CALENDAR, load_external_flow_ledger
 from tools.krw_twr import load_observation_calendar
 from tools.performance_report import REPORT_CHARTS, KrwReportInputs, build_report
 from tools.report_publication import publish_report
-from tools.reviewed_csv import read_locked, validated_copy, writer_lock
+from tools.reviewed_csv import LOCK_TIMEOUT, read_locked, validated_copy, writer_lock
 
 logger = logging.getLogger(__name__)
 CURRENT = {"current_new", "current_persisted"}
@@ -72,15 +76,17 @@ def _locked_inputs():
     calendar_path = Path(DEFAULT_OBSERVATION_CALENDAR)
     ledger_path = Path(DEFAULT_KRW_FLOWS)
     if not snapshot_path.parent.exists() and not calendar_path.parent.exists() and not ledger_path.parent.exists():
-        yield None, None, None
+        yield None, None, None, {}
         return
     with ExitStack() as stack:
-        snapshot, _ = stack.enter_context(read_locked(snapshot_path, "Snapshot", optional=True))
-        stack.enter_context(writer_lock(calendar_path, "Calendar"))
-        stack.enter_context(writer_lock(ledger_path, "Ledger"))
-        calendar, _ = stack.enter_context(read_locked(calendar_path, "Calendar", optional=True))
-        ledger, _ = stack.enter_context(read_locked(ledger_path, "Ledger", optional=True))
-        yield snapshot, calendar, ledger
+        snapshot, _ = stack.enter_context(read_locked(snapshot_path, "Snapshot", optional=True, timeout=LOCK_TIMEOUT))
+        stack.enter_context(writer_lock(calendar_path, "Calendar", timeout=LOCK_TIMEOUT))
+        stack.enter_context(writer_lock(ledger_path, "Ledger", timeout=LOCK_TIMEOUT))
+        require_settled(ledger_path)
+        calendar, _ = stack.enter_context(read_locked(calendar_path, "Calendar", optional=True, timeout=LOCK_TIMEOUT))
+        ledger, _ = stack.enter_context(read_locked(ledger_path, "Ledger", optional=True, timeout=LOCK_TIMEOUT))
+        bindings = event_bindings(FlowJournal(ledger_path).entries())
+        yield snapshot, calendar, ledger, bindings
 
 
 def _freshness(loaded, run_id, expected_run, now, collection):
@@ -131,7 +137,7 @@ def _write_diagnostic(staged, outcome):
 
 def _build(staged, outcome, captured, expected_run, collection, benchmarks):
     identity = outcome.identity
-    snapshot, calendar, ledger = captured
+    snapshot, calendar, ledger, bindings = captured
     now = datetime.now(broker_equity.KST)
     loaded = broker_equity.parse_broker_equity(snapshot or b"", as_of=now)
     freshness, fetched = _freshness(loaded, identity["run_id"], expected_run, now, collection)
@@ -140,9 +146,11 @@ def _build(staged, outcome, captured, expected_run, collection, benchmarks):
         _write_diagnostic(staged, outcome)
         outcome.generation = "generated"
         return
+    reviewed_ledger = validated_copy(ledger or b"", load_external_flow_ledger)
+    apply_event_bindings(loaded, reviewed_ledger, bindings)
     inputs = KrwReportInputs(
         loaded,
-        validated_copy(ledger or b"", load_external_flow_ledger),
+        reviewed_ledger,
         validated_copy(calendar or b"", load_observation_calendar),
     )
     validated = build_report(argparse.Namespace(
@@ -170,18 +178,28 @@ def _build(staged, outcome, captured, expected_run, collection, benchmarks):
     outcome.validation = "validated" if validated else "diagnostic"
 
 
-def _newer_report_exists(output, identity):
-    expected = (identity["observation_date"], identity["run_id"])
+def newer_report_exists(output, identity):
+    """Reject an older observation across both report publishers."""
+    expected_date = identity["observation_date"] or ""
+    expected_run = identity["run_id"] or ""
     for directory in (output / "latest", output):
         try:
             summary = json.loads((directory / "performance_summary.json").read_text(encoding="utf-8"))
-            scheduled = summary.get("scheduled_report")
+            scheduled = summary.get("scheduled_report") or summary.get("operator_report")
             # A run started earlier can still collect later on the same date.
             if not scheduled:
                 continue
-            if scheduled["observation_date"] > expected[0]:
+            published_date = scheduled["observation_date"] or ""
+            if published_date > expected_date:
                 return True
-            if identity["freshness"] not in CURRENT and (scheduled["observation_date"], scheduled["run_id"]) > expected:
+            if published_date != expected_date:
+                continue
+            fetched = scheduled.get("fetched_at_kst")
+            current = identity.get("fetched_at_kst")
+            if fetched and current and pd.Timestamp(fetched) > pd.Timestamp(current):
+                return True
+            if (identity.get("freshness") not in CURRENT and not current
+                    and published_date and (scheduled["run_id"] or "") > expected_run):
                 return True
         except (FileNotFoundError, ValueError, TypeError, AttributeError, KeyError):
             continue
@@ -196,13 +214,16 @@ def _generate_and_publish(output, outcome, expected_run, collection, benchmarks,
             with _locked_inputs() as captured:
                 pass
             _build(staged, outcome, captured, expected_run, collection, benchmarks)
+        except FlowRecoveryRequired:
+            outcome.error = "operator_recovery_required"
+            return
         except Exception as exc:
             outcome.generation = "failed"
             outcome.error = type(exc).__name__
             staged = Path(temp) / "diagnostic"
             _write_diagnostic(staged, outcome)
 
-        if _newer_report_exists(output, outcome.identity):
+        if newer_report_exists(output, outcome.identity):
             outcome.publication = "superseded"
             return
         if captured is None:
@@ -253,7 +274,7 @@ def run_krw_report(
         )
     try:
         output.mkdir(parents=True, exist_ok=True)
-        with writer_lock(output / "scheduled-report", "Scheduled report"):
+        with writer_lock(output / "scheduled-report", "Scheduled report", timeout=LOCK_TIMEOUT):
             _generate_and_publish(output, outcome, expected_run, collection, benchmarks, latest, history)
     except Exception as exc:
         outcome.publication = "failed"

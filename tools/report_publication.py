@@ -7,6 +7,7 @@ import stat
 from pathlib import Path
 
 from tools.performance_report import REPORT_CHARTS, REPORT_FILES
+from tools.reviewed_csv import sync_directory
 
 AT_FDCWD = -100
 RENAME_EXCHANGE = 2
@@ -34,7 +35,7 @@ def _install_directory(staged: Path, target: Path) -> None:
         raise OSError(error, os.strerror(error))
 
 
-def _replace_root(staged: Path, output: Path, observation_date: str) -> None:
+def _replace_root(staged: Path, output: Path, observation_date: str, *, durable=False) -> None:
     # The output root can itself be a bind mount. Withdraw its compatibility
     # index/summary during the per-file update so they cannot claim success.
     pending = staged.parent / "pending.html"
@@ -43,6 +44,9 @@ def _replace_root(staged: Path, output: Path, observation_date: str) -> None:
         f'<p>KRW report for {observation_date} KST is being published. Performance: N/A.</p>',
         encoding="utf-8",
     )
+    if durable:
+        with pending.open("rb") as handle:
+            os.fsync(handle.fileno())
     pending.replace(output / "index.html")
     (output / "performance_summary.json").unlink(missing_ok=True)
     charts = output / "charts"
@@ -61,17 +65,40 @@ def _replace_root(staged: Path, output: Path, observation_date: str) -> None:
             destination.unlink(missing_ok=True)
 
 
-def publish_report(staged: Path, output: Path, *, identity: dict, latest: bool, history: bool) -> None:
+def _sync_bundle(directory):
+    for root, _, files in os.walk(directory, topdown=False):
+        for name in files:
+            with (Path(root) / name).open("rb") as handle:
+                os.fsync(handle.fileno())
+        sync_directory(root)
+
+
+def publish_report(staged: Path, output: Path, *, identity: dict, latest: bool, history: bool,
+                   durable: bool = False) -> None:
     """Publish a complete bundle per destination under the report writer lock."""
+    if durable:
+        _sync_bundle(staged)
     if latest:
         latest_stage = staged.parent / "latest"
         shutil.copytree(staged, latest_stage)
+        if durable:
+            _sync_bundle(latest_stage)
     if history:
         history_dir = output / "history"
         history_dir.mkdir(exist_ok=True)
         history_stage = staged.parent / "history"
         shutil.copytree(staged, history_stage)
+        if durable:
+            _sync_bundle(history_stage)
         _install_directory(history_stage, history_dir / identity["report_id"])
-    _replace_root(staged, output, identity["observation_date"])
+        if durable:
+            sync_directory(history_dir)
+    _replace_root(staged, output, identity["observation_date"] or "unavailable", durable=durable)
     if latest:
         _install_directory(latest_stage, output / "latest")
+    if durable:
+        if latest:
+            sync_directory(output / "latest")
+        sync_directory(output / "charts")
+        sync_directory(output)
+        sync_directory(output.parent)

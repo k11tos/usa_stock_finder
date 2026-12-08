@@ -79,7 +79,8 @@ def align_observations(series: pd.Series, fetched: pd.Series) -> pd.DataFrame:
 
 
 def compare_benchmarks(daily: pd.DataFrame, twr: pd.DataFrame, symbols: list[str],
-                       returns_validated: bool) -> tuple[pd.DataFrame, pd.DataFrame, dict, list[str]]:
+                       returns_validated: bool, *, offline: bool = False
+                       ) -> tuple[pd.DataFrame, pd.DataFrame, dict, list[str]]:
     """Return normalized KRW indices, auditable source dates, metrics and safe warnings."""
     index = pd.DatetimeIndex(daily["run_date"])
     normalized = pd.DataFrame(index=index)
@@ -93,6 +94,12 @@ def compare_benchmarks(daily: pd.DataFrame, twr: pd.DataFrame, symbols: list[str
         metrics[f"excess_return_vs_{symbol}"] = None
         metrics["benchmark_status"][symbol] = "unavailable"
         metrics["benchmark_unavailable_reasons"][symbol] = []
+    if offline and symbols:
+        reason = "Historical benchmark and FX inputs are unavailable for offline regeneration."
+        for symbol in symbols:
+            metrics["benchmark_unavailable_reasons"][symbol] = [reason]
+        metrics["benchmark_data_source"] = "unavailable"
+        return normalized, pd.DataFrame(columns=AUDIT_COLUMNS), metrics, [reason]
     if not returns_validated or not symbols:
         if symbols:
             for symbol in symbols:

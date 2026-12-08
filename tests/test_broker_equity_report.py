@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import fcntl
 import json
 import multiprocessing
 import subprocess
@@ -80,7 +81,7 @@ def test_first_writer_blocks_reader_until_snapshot_is_flushed(broker_path):
     row = record()
 
     def write_snapshot():
-        real_flock = broker_equity.fcntl.flock
+        real_flock = fcntl.flock
 
         def pause_after_lock(file_obj, operation):
             real_flock(file_obj, operation)
@@ -91,19 +92,19 @@ def test_first_writer_blocks_reader_until_snapshot_is_flushed(broker_path):
         equity.update(fetched_at_kst=row["fetched_at_kst"], source=EXPECTED_SOURCE, query_parameters={
             "WCRC_FRCR_DVSN_CD": "01", "NATN_CD": "840", "TR_MKET_CD": "00", "INQR_DVSN_CD": "00",
         })
-        with patch.object(broker_equity.fcntl, "flock", pause_after_lock):
+        with patch.object(fcntl, "flock", pause_after_lock):
             append_broker_equity_snapshot(row["run_id"], row["run_date"], equity)
 
     def read_snapshot():
-        real_flock = broker_equity.fcntl.flock
+        real_flock = fcntl.flock
 
         def signal_lock(file_obj, operation):
-            assert operation == broker_equity.fcntl.LOCK_SH
+            assert operation == fcntl.LOCK_SH
             sender.send("attempting shared lock")
             real_flock(file_obj, operation)
             sender.send("acquired shared lock")
 
-        with patch.object(broker_equity.fcntl, "flock", signal_lock):
+        with patch.object(fcntl, "flock", signal_lock):
             sender.send(load_broker_equity(as_of=AS_OF))
         sender.close()
 
@@ -147,15 +148,14 @@ def test_first_writer_blocks_reader_until_snapshot_is_flushed(broker_path):
 
 def test_empty_snapshot_is_diagnosed_after_shared_lock(broker_path, monkeypatch):
     broker_path.touch()
-    real_flock = broker_equity.fcntl.flock
+    real_lock = broker_equity.lock_shared
     locked = []
 
-    def check_lock(file_obj, operation):
-        assert operation == broker_equity.fcntl.LOCK_SH
-        real_flock(file_obj, operation)
+    def check_lock(file_obj, **kwargs):
+        real_lock(file_obj, **kwargs)
         locked.append(file_obj.name)
 
-    monkeypatch.setattr(broker_equity.fcntl, "flock", check_lock)
+    monkeypatch.setattr(broker_equity, "lock_shared", check_lock)
     result = load_broker_equity(as_of=AS_OF)
     assert len(locked) == 1
     assert result.daily.empty
@@ -226,12 +226,12 @@ def fail_snapshot_read():
                       "disappeared": FileNotFoundError(str(error))}
             path.open.side_effect = errors[stage]
         elif stage == "lock":
-            patcher.setattr(broker_equity.fcntl, "flock", MagicMock(side_effect=error))
+            patcher.setattr(broker_equity, "lock_shared", MagicMock(side_effect=error))
         elif stage == "read":
             opener = mock_open(read_data=b"")
             opener.return_value.read.side_effect = error
             path.open = opener
-            patcher.setattr(broker_equity.fcntl, "flock", MagicMock())
+            patcher.setattr(broker_equity, "lock_shared", MagicMock())
         else:
             raise AssertionError("Unknown failure stage")
         patcher.setattr(broker_equity, "BROKER_EQUITY_PATH", path)
@@ -254,7 +254,7 @@ def test_snapshot_filesystem_failure_is_sanitized_and_recovers(broker_path, monk
                        for warning in result.warnings)
         if stage == "read":
             path.open.assert_called_once_with("rb")
-            broker_equity.fcntl.flock.assert_called_once_with(path.open.return_value, broker_equity.fcntl.LOCK_SH)
+            broker_equity.lock_shared.assert_called_once_with(path.open.return_value, timeout=None)
 
     recovered = load_broker_equity(as_of=AS_OF)
     assert recovered.daily["total_asset_krw"].tolist() == [1000000.0]

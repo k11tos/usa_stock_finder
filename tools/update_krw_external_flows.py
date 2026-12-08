@@ -18,8 +18,9 @@ from tempfile import NamedTemporaryFile
 import pandas as pd
 
 from tools.broker_equity import KST, parse_broker_equity
+from tools.krw_flow_journal import require_settled
 from tools.krw_twr import ATTESTATIONS, FLOW_HEADERS, load_external_flow_ledger, load_observation_calendar
-from tools.reviewed_csv import read_locked, replace_csv, validated_copy, writer_lock
+from tools.reviewed_csv import LOCK_TIMEOUT, read_locked, replace_csv, validated_copy, writer_lock
 
 MANIFEST_HEADERS = [key for key in FLOW_HEADERS if key not in {"source", "description"}]
 
@@ -206,16 +207,19 @@ def _build_plan(args, snapshot_bytes, calendar_bytes, original, manifest_bytes):
 def _run(args):
     # All Stage C writers take these in the same order. The collector uses the
     # snapshot inode only. Calendar and ledger writers must use their sidecars.
-    calendar_lock = writer_lock(args.calendar, "Calendar") if args.apply else nullcontext()
-    ledger_lock = writer_lock(args.ledger, "Ledger") if args.apply else nullcontext()
-    with read_locked(args.snapshots, "Snapshot", optional=True) as (snapshot, _), calendar_lock, ledger_lock:
-        with read_locked(args.calendar, "Calendar", optional=True) as (calendar, _):
-            with read_locked(args.ledger, "Ledger", optional=True) as (original, previous):
+    calendar_lock = (writer_lock(args.calendar, "Calendar", timeout=LOCK_TIMEOUT)
+                     if args.apply else nullcontext())
+    ledger_lock = writer_lock(args.ledger, "Ledger", timeout=LOCK_TIMEOUT) if args.apply else nullcontext()
+    with (read_locked(args.snapshots, "Snapshot", optional=True, timeout=LOCK_TIMEOUT) as (snapshot, _),
+          calendar_lock, ledger_lock):
+        require_settled(args.ledger)
+        with read_locked(args.calendar, "Calendar", optional=True, timeout=LOCK_TIMEOUT) as (calendar, _):
+            with read_locked(args.ledger, "Ledger", optional=True, timeout=LOCK_TIMEOUT) as (original, previous):
                 if args.apply and previous and stat.S_IMODE(previous.st_mode) & ~0o640:
                     raise ValueError("Ledger mode must allow access only to its owner and optional group read.")
                 manifest = None
                 if args.manifest:
-                    with read_locked(args.manifest, "Manifest") as (manifest, _):
+                    with read_locked(args.manifest, "Manifest", timeout=LOCK_TIMEOUT) as (manifest, _):
                         pass
                 plan, proposed = _build_plan(args, snapshot or b"", calendar or b"", original, manifest)
             if args.apply and not plan.conflicts:

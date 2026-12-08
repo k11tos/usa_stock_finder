@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -19,13 +20,19 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # pylint: disable=wrong-import-position,ungrouped-imports
 
 if __package__:
-    from .broker_equity import BrokerEquityData, load_broker_equity
+    from .broker_equity import BrokerEquityData, locked_broker_equity
+    from .krw_flow_evidence import apply_event_bindings, event_bindings
+    from .krw_flow_journal import FlowJournal, require_settled
+    from .reviewed_csv import LOCK_TIMEOUT, writer_lock
     from .krw_benchmarks import compare_benchmarks
     from .krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
                           ExternalFlowLedger, ObservationCalendar, OperatorFlowPolicy, calculate_twr,
                           interval_volatility, load_external_flow_ledger, load_observation_calendar)
 else:  # Support the existing `python tools/performance_report.py` entry point.
-    from broker_equity import BrokerEquityData, load_broker_equity
+    from broker_equity import BrokerEquityData, locked_broker_equity
+    from krw_flow_evidence import apply_event_bindings, event_bindings
+    from krw_flow_journal import FlowJournal, require_settled
+    from reviewed_csv import LOCK_TIMEOUT, writer_lock
     from krw_benchmarks import compare_benchmarks
     from krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
                          ExternalFlowLedger, ObservationCalendar, OperatorFlowPolicy, calculate_twr,
@@ -646,11 +653,19 @@ class KrwReportInputs:
 
 
 def _load_krw_report_inputs(args: argparse.Namespace) -> KrwReportInputs:
-    return KrwReportInputs(
-        load_broker_equity(args.start_date, args.end_date),
-        load_external_flow_ledger(getattr(args, "krw_external_flows", DEFAULT_KRW_FLOWS)),
-        load_observation_calendar(getattr(args, "krw_observation_calendar", DEFAULT_OBSERVATION_CALENDAR)),
-    )
+    ledger = Path(getattr(args, "krw_external_flows", DEFAULT_KRW_FLOWS))
+    calendar = Path(getattr(args, "krw_observation_calendar", DEFAULT_OBSERVATION_CALENDAR))
+    if calendar.resolve() == ledger.resolve():
+        raise ValueError("Flow ledger and observation calendar require distinct paths.")
+    with ExitStack() as locks:
+        observations = locks.enter_context(locked_broker_equity(args.start_date, args.end_date, timeout=LOCK_TIMEOUT))
+        for path, label in ((calendar, "Calendar"), (ledger, "Ledger")):
+            if path.parent.exists():
+                locks.enter_context(writer_lock(path, label, timeout=LOCK_TIMEOUT))
+        require_settled(ledger)
+        reviewed_ledger = load_external_flow_ledger(ledger)
+        apply_event_bindings(observations, reviewed_ledger, event_bindings(FlowJournal(ledger).entries()))
+        return KrwReportInputs(observations, reviewed_ledger, load_observation_calendar(calendar))
 
 
 def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool:
@@ -696,8 +711,10 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
                                   + metrics["observation_gap_warnings"]),
         **metrics,
     }
+    operator_report = getattr(args, "operator_report", None)
+    benchmark_options = {"offline": True} if operator_report is not None else {}
     benchmark_index, benchmark_curve, benchmark_metrics, benchmark_warnings = compare_benchmarks(
-        daily, twr, args.benchmarks, summary["returns_validated"],
+        daily, twr, args.benchmarks, summary["returns_validated"], **benchmark_options,
     )
     summary.update(benchmark_metrics)
     summary["data_quality_warnings"].extend(benchmark_warnings)
@@ -709,6 +726,8 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
     summary["requested_end_date"] = args.end_date
     if identity is not None:
         summary["scheduled_report"] = identity
+    if operator_report is not None:
+        summary["operator_report"] = operator_report
     summary["report_status"] = (
         ("validated_with_warnings" if summary["data_quality_warnings"] else "validated")
         if summary["returns_validated"] else "invalid"
@@ -759,6 +778,9 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
                                f"(run {identity['run_id']}, {identity['freshness']})")
         metric_lines.insert(1, f"Selected KST timestamp: {identity['fetched_at_kst']}")
         metric_lines.insert(2, f"Report ID: {identity['report_id']}")
+    if operator_report is not None:
+        metric_lines.insert(0, f"Report ID: {operator_report['report_id']}")
+        metric_lines.insert(1, f"Ledger revision: {operator_report['ledger_revision']}")
     for symbol in args.benchmarks:
         excess = summary[f"excess_return_vs_{symbol}"]
         metric_lines.extend([
@@ -830,7 +852,17 @@ def build_report(args: argparse.Namespace) -> bool | None:
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
     if data_source == "broker_krw":
-        return _build_broker_krw_report(args, output_dir)
+        if getattr(args, "krw_inputs", None) is not None:
+            return _build_broker_krw_report(args, output_dir)
+        with writer_lock(output_dir / "scheduled-report", "Scheduled report", timeout=LOCK_TIMEOUT):
+            for directory in (output_dir, output_dir / "latest"):
+                try:
+                    published = json.loads((directory / "performance_summary.json").read_bytes())
+                except (FileNotFoundError, ValueError):
+                    continue
+                if isinstance(published, dict) and published.get("operator_report"):
+                    raise ValueError("Use the operator retry command or choose a separate report output.")
+            return _build_broker_krw_report(args, output_dir)
     (output_dir / "broker_equity_observations.csv").unlink(missing_ok=True)
     (output_dir / "twr_curve.csv").unlink(missing_ok=True)
     (output_dir / "benchmark_curve.csv").unlink(missing_ok=True)
