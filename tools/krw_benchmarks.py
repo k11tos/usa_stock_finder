@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -78,8 +80,25 @@ def align_observations(series: pd.Series, fetched: pd.Series) -> pd.DataFrame:
     return aligned[["quote_date", "value", "reason"]]
 
 
+def benchmark_quotes(daily: pd.DataFrame):
+    """Lazily fetch and align each historical series once per generated report."""
+    @cache
+    def download(symbol, field):
+        try:
+            dates = daily["run_date"]
+            series = fetch_series(symbol, field, dates.min(), dates.max())
+            return align_observations(series, daily["fetched_at_kst"])
+        except Exception:  # Preserve offline reports on network/provider errors.
+            failed = align_observations(pd.Series(dtype=float), daily["fetched_at_kst"])
+            failed["reason"] = "provider request or response failure"
+            return failed
+
+    return download
+
+
 def compare_benchmarks(daily: pd.DataFrame, twr: pd.DataFrame, symbols: list[str],
-                       returns_validated: bool, *, offline: bool = False, operator_returns_computable: bool = False
+                       returns_validated: bool, *, offline: bool = False, operator_returns_computable: bool = False,
+                       quotes=None,
                        ) -> tuple[pd.DataFrame, pd.DataFrame, dict, list[str]]:
     """Return normalized KRW indices, auditable source dates, metrics and safe warnings."""
     index = pd.DatetimeIndex(daily["run_date"])
@@ -107,16 +126,8 @@ def compare_benchmarks(daily: pd.DataFrame, twr: pd.DataFrame, symbols: list[str
             warnings.append("Benchmark and excess returns: N/A; full-period portfolio TWR is not validated.")
         return normalized, pd.DataFrame(columns=AUDIT_COLUMNS), metrics, warnings
 
-    def download(symbol, field):
-        try:
-            series = fetch_series(symbol, field, index.min(), index.max())
-            return align_observations(series, daily["fetched_at_kst"])
-        except Exception:  # Network/provider failures must not suppress the portfolio report or expose raw errors.
-            failed = align_observations(pd.Series(dtype=float), daily["fetched_at_kst"])
-            failed["reason"] = "provider request or response failure"
-            return failed
-
-    fx = download("KRW=X", "Close")
+    quotes = quotes or benchmark_quotes(daily)
+    fx = quotes("KRW=X", "Close").loc[daily.index]
     if fx["value"].isna().any():
         warnings.append("Historical USD/KRW FX missing, invalid or stale on aligned dates; KRW comparisons are N/A.")
     strategy_index = twr["twr_index"].to_numpy(dtype=float)
@@ -126,7 +137,7 @@ def compare_benchmarks(daily: pd.DataFrame, twr: pd.DataFrame, symbols: list[str
             metrics["benchmark_unavailable_reasons"][symbol].append(reason)
             warnings.append(reason)
             continue
-        prices = download(symbol, "Adj Close")
+        prices = quotes(symbol, "Adj Close").loc[daily.index]
         for label, aligned in (("Historical USD/KRW FX", fx), (symbol, prices)):
             for pos, (_, row) in enumerate(aligned.iterrows()):
                 if pd.isna(row["value"]):
