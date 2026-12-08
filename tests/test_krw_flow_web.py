@@ -130,12 +130,13 @@ def test_write_requires_host_origin_csrf_and_bounded_form(web, register):
     form = web.preview()
     for header in ({**form, "csrf": "bad"}, {**form, "csrf": "💣"}):
         assert web.request("/preview", header)[0] == 403
-    assert web.request("/retry", {"csrf": form["csrf"]}, origin=FORGED)[0] == 403
-    assert web.request("/preview", form, origin="")[0] == 403
-    assert web.request("/preview", form, origin="null")[0] == 403
-    assert web.request("/preview", form, headers={"Host": "wrong.test"})[0] == 403
-    assert web.request("/preview", {**form, "description": "a" * (krw_flow_web.MAX_BODY + 1)})[0] == 413
-    assert web.request("/preview", form, headers={"Content-Type": "text/plain"})[0] == 415
+    # These checks must reject the headers without waiting for a body.
+    assert web.request("/retry", {}, origin=FORGED)[0] == 403
+    assert web.request("/preview", {}, origin="")[0] == 403
+    assert web.request("/preview", {}, origin="null")[0] == 403
+    assert web.request("/preview", {}, headers={"Host": "wrong.test"})[0] == 403
+    assert web.request("/preview", {}, headers={"Content-Length": str(krw_flow_web.MAX_BODY + 1)})[0] == 413
+    assert web.request("/preview", {}, headers={"Content-Type": "text/plain"})[0] == 415
     assert web.request("/preview", list(form.items()) + [("action", "add")])[0] == 400
     assert web.request("/retry")[0] == 404
     assert web.request("/apply")[0] == 404
