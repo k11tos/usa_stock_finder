@@ -6,6 +6,7 @@
 import base64
 import errno
 import http.client
+import json
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -18,10 +19,11 @@ from urllib.parse import urlencode
 import pytest
 
 import krw_report_runner as runner
-from tests.test_krw_flow_register import register, seed, summary  # pylint: disable=unused-import
+from tests.test_krw_flow_register import incomplete, register, seed, summary  # pylint: disable=unused-import
 from tests.test_krw_report_runner import DAY, RUN, FixedTime
-from tests.test_krw_twr import attestation, flow, stamp
-from tools import krw_flow_register, krw_flow_web
+from tests.test_krw_twr import attestation, flow, snapshot, stamp, write_csv
+from tools import krw_flow_journal, krw_flow_register, krw_flow_web
+from tools.broker_equity import HEADERS
 from tools.krw_flow_register import FlowRegister
 from tools.reviewed_csv import reader_lock, writer_lock
 
@@ -94,6 +96,11 @@ class Client:
         status, _, page = self.request("/preview", form)
         assert status == 200, page
         return {**HiddenFields(page).fields, "confirmed": "yes"}
+
+    def reconciliation(self, record_id="coverage-2", **override):
+        fields = self.fields("/reconcile?" + urlencode({"id": record_id}))
+        return {**fields, "review_ref": "synthetic-review", "correction_reason": "대조를 완료했습니다",
+                "reviewed": "yes", **override}
 
 
 @pytest.fixture
@@ -292,6 +299,198 @@ def test_get_does_not_create_ledger_sidecar(web, register):
     sidecar.unlink()
     assert web.request("/")[0] == 503
     assert not sidecar.exists()
+
+
+def test_pending_event_correction_then_web_reconciliation(web, register):
+    seed(register, [incomplete(), flow(50, record_id="deposit-1", verification_status="pending")])
+    page = web.request("/?kind=withdrawal")[2]
+    assert "확인이 필요한 구간" in page and "불완전한 구간 증빙" in page
+    assert "증빙 확인 대기 중인 거래" in page
+    detail = web.request("/reconcile?id=coverage-2")[2]
+    assert "deposit-1" in detail and "20260101_160000" in detail and RUN in detail
+    assert 'action="/preview"' not in detail
+
+    edit = {**web.preview(amount_krw="40"), **web.fields("/edit?id=deposit-1")}
+    assert web.request("/apply", web.confirm(edit))[0] == 200
+    assert summary(register)["cumulative_return_pct"] is None
+    form = web.reconciliation()
+    assert json.loads(form["event_ids"]) == ["deposit-1"]
+    status, _, page = web.request("/apply", web.confirm(form))
+    assert status == 200 and "구간 증빙 저장 완료" in page and "보고서 생성 완료" in page
+    assert summary(register)["cumulative_return_pct"] == 20
+    assert summary(register)["returns_validated"]
+    assert "확인이 필요한 구간" not in web.request("/")[2]
+
+
+def test_deleted_pending_event_can_be_reviewed_as_zero(web, register):
+    seed(register, [flow(50, record_id="deposit-1", verification_status="pending")])
+    assert "증빙 확인 대기 중인 거래" in web.request("/")[2]
+    assert "확인이 필요한 구간" in web.request("/")[2]
+    deletion = {**web.fields("/delete?id=deposit-1"), "correction_reason": ""}
+    assert web.request("/apply", web.confirm(deletion))[0] == 200
+    assert summary(register)["cumulative_return_pct"] is None
+    marker = register.list()["records"][0]["record_id"]
+    form = web.reconciliation(marker)
+    assert json.loads(form["event_ids"]) == []
+    assert web.request("/apply", web.confirm(form))[0] == 200
+    assert summary(register)["cumulative_return_pct"] == 60
+    assert summary(register)["interval_return_counts"]["verified_zero"] == 1
+
+
+@pytest.mark.parametrize(("timing", "effective", "expected"), [
+    ("end", stamp(2), 60), ("unknown", "2026-01-02", None),
+    ("intraday", "2026-01-02T12:30:00+09:00", None),
+])
+def test_web_review_includes_all_offsetting_events(web, register, timing, effective, expected):
+    deposit = flow(50, timing, effective_at=effective)
+    withdrawal = flow(-50)
+    seed(register, [incomplete(), deposit, withdrawal])
+    form = web.reconciliation()
+    event_ids = [deposit["record_id"], withdrawal["record_id"]]
+    assert json.loads(form["event_ids"]) == event_ids
+    assert web.request("/preview", {**form, "event_ids": "[]"})[0] == 400
+    assert web.request("/preview", {**form, "event_ids": json.dumps(event_ids[:1])})[0] == 400
+    status, _, page = web.request("/preview", form)
+    assert status == 200 and all(event_id in page for event_id in event_ids)
+    assert "synthetic-review" in page and "대조를 완료했습니다" in page
+    assert web.request("/apply", {**HiddenFields(page).fields, "confirmed": "yes"})[0] == 200
+    report = summary(register)
+    assert report["cumulative_return_pct"] == expected
+    assert report["interval_return_counts"]["verified_zero"] == 0
+    if expected is None:
+        assert any("timing" in reason for reason in report["twr_unavailable_reasons"])
+        assert register.list()["records"][0]["classification"] == "complete"
+    else:
+        assert report["interval_return_counts"]["verified_nonzero"] == 1
+
+
+@pytest.mark.parametrize("closing", [stamp(2), "2026-01-02T16:01:00+09:00"])
+def test_web_rechecks_superseded_verified_zero_observation(web, register, closing):
+    seed(register, [incomplete()])
+    assert web.request("/apply", web.confirm(web.reconciliation()))[0] == 200
+    previous_csv = register.paths.ledger.read_bytes()
+    replacement = "20260102_160100"
+    write_csv(register.paths.snapshots, HEADERS, [
+        snapshot(1, 100, run_id="20260101_160000"), snapshot(2, 160, run_id=replacement, fetched_at_kst=closing),
+    ])
+    before = web.request("/")[2]
+    assert "관측 변경으로 재검토가 필요한 구간 증빙" in before
+    assert web.request("/retry", web.fields("/"))[0] == 200
+    assert summary(register)["cumulative_return_pct"] is None
+    detail = web.request("/reconcile?id=coverage-2")[2]
+    assert RUN in detail and replacement in detail and closing in detail
+    form = web.reconciliation(review_ref="new-observation-review")
+    assert form["closing_run_id"] == replacement
+    assert web.request("/preview", {**form, "closing_run_id": RUN})[0] == 400
+    assert web.request("/apply", web.confirm(form))[0] == 200
+    assert summary(register)["cumulative_return_pct"] == 60
+    assert register.list()["records"][0]["interval_end"] == closing
+    entries = krw_flow_journal.FlowJournal(register.paths.ledger).entries()
+    assert entries[-1]["before_csv"].encode() == previous_csv
+    assert entries[-1]["plan"]["selected_runs"] == ["20260101_160000", replacement]
+    assert entries[-1]["change"]["event_ids"] == []
+
+
+def test_reconciliation_authorization_confirmation_staleness_and_duplicate(web, register):
+    seed(register, [incomplete()])
+    form = web.reconciliation()
+    assert web.request("/reconcile?id=coverage-2", auth=None)[0] == 401
+    assert web.request("/preview", {}, auth=None)[0] == 401
+    assert web.request("/apply", {}, auth=None)[0] == 401
+    assert web.request("/preview", {}, origin=FORGED)[0] == 403
+    assert web.request("/apply", {}, origin=FORGED)[0] == 403
+    assert web.request("/preview", {**form, "csrf": "forged"})[0] == 403
+    assert web.request("/preview", {**form, "reviewed": ""})[0] == 400
+    assert web.request("/preview", {**form, "review_ref": "<script>"})[0] == 400
+    assert web.request("/preview", {**form, "correction_reason": " "})[0] == 400
+    confirm = web.confirm(form)
+    assert web.request("/apply", {**confirm, "confirmed": ""})[0] == 403
+    assert web.request("/apply", {**confirm, "review_ref": "tampered"})[0] == 403
+    assert web.request("/apply", {**confirm, "csrf": "forged"})[0] == 403
+    with register.paths.snapshots.open("ab") as snapshots:
+        snapshots.write(b"\n")
+    assert web.request("/apply", confirm)[0] == 409
+    assert web.request("/preview", form)[0] == 409
+    assert register.list()["records"][0]["classification"] == "incomplete"
+    fresh = web.confirm(web.reconciliation())
+    assert web.request("/apply", fresh)[0] == 200
+    status, _, page = web.request("/apply", fresh)
+    assert status == 200 and "이미 저장된 요청" in page
+    assert len(krw_flow_journal.FlowJournal(register.paths.ledger).entries()) == 1
+
+
+def test_reconciliation_preserves_save_when_report_fails(web, register, monkeypatch):
+    seed(register, [incomplete(), flow(50)])
+    approved = web.confirm(web.reconciliation())
+
+    def failure(*_args):
+        raise RuntimeError("synthetic report failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(krw_flow_register, "_build_bundle", failure)
+        status, _, page = web.request("/apply", approved)
+    assert status == 503 and "구간 증빙 저장 완료" in page and "보고서 생성 실패" in page
+    assert summary(register)["cumulative_return_pct"] is None
+    assert register.list()["records"][0]["classification"] == "complete"
+    assert web.request("/retry", web.fields("/"))[0] == 200
+    assert summary(register)["cumulative_return_pct"] == 10
+    assert len(krw_flow_journal.FlowJournal(register.paths.ledger).entries()) == 1
+
+
+def test_reconciliation_rejects_pending_conflicting_and_invalid_calendar(web, register):
+    seed(register, [incomplete()])
+    form = web.reconciliation()
+    pending = flow(50, verification_status="pending")
+    seed(register, [incomplete(), pending])
+    revision = register.list(include_reconciliation=True)["input_revision"]
+    assert web.request("/preview", {**form, "input_revision": revision,
+                                    "event_ids": json.dumps([pending["record_id"]])})[0] == 400
+    seed(register, [incomplete(), attestation(record_id="conflicting-coverage")])
+    assert web.request("/")[0] == 503
+    seed(register, [incomplete()])
+    register.paths.calendar.unlink()
+    assert "검증된 수집 일정과 관측이 필요합니다" in web.request("/")[2]
+    revision = register.list(include_reconciliation=True)["input_revision"]
+    assert web.request("/preview", {**form, "input_revision": revision})[0] == 400
+    assert register.list()["records"][0]["classification"] == "incomplete"
+
+
+def test_superseded_event_requires_its_own_correction_before_interval_review(web, register):
+    seed(register, [incomplete()])
+    add = web.preview()
+    assert web.request("/apply", web.confirm(add))[0] == 200
+    stale_form = web.reconciliation()
+    new_run = "20260102_160100"
+    write_csv(register.paths.snapshots, HEADERS, [
+        snapshot(1, 100, run_id="20260101_160000"), snapshot(2, 160, run_id=new_run),
+    ])
+    detail = web.request("/reconcile?id=coverage-2")[2]
+    assert "관측이 변경된 거래" in detail and "기존 관측 실행" in detail and RUN in detail
+    assert 'action="/preview"' not in detail
+    revision = register.list(include_reconciliation=True)["input_revision"]
+    assert web.request("/preview", {**stale_form, "input_revision": revision, "closing_run_id": new_run})[0] == 400
+    correction = {**add, **web.fields("/edit?id=deposit-1"), "source": "rechecked evidence",
+                  "correction_reason": "Reviewed against the current observation"}
+    assert web.request("/apply", web.confirm(correction))[0] == 200
+    assert web.request("/apply", web.confirm(web.reconciliation()))[0] == 200
+    assert summary(register)["cumulative_return_pct"] == 10
+
+
+def test_changed_observation_times_cannot_move_overlapping_event_evidence(web, register):
+    seed(register, [incomplete(), flow(50)])
+    form = web.reconciliation()
+    assert web.request("/apply", web.confirm(form))[0] == 200
+    original = register.paths.ledger.read_bytes()
+    replacement = "20260102_160100"
+    write_csv(register.paths.snapshots, HEADERS, [
+        snapshot(1, 100, run_id="20260101_160000"),
+        snapshot(2, 160, run_id=replacement, fetched_at_kst="2026-01-02T16:01:00+09:00"),
+    ])
+    assert "겹치는 기존 증빙" in web.request("/reconcile?id=coverage-2")[2]
+    revision = register.list(include_reconciliation=True)["input_revision"]
+    forged = {**form, "input_revision": revision, "closing_run_id": replacement, "event_ids": "[]"}
+    assert web.request("/preview", forged)[0] == 400
+    assert register.paths.ledger.read_bytes() == original
 
 
 def test_socket_restart_recovers_abandoned_path_and_serializes_startup():

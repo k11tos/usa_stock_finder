@@ -1,5 +1,6 @@
 """Escaped Korean HTML for the private KRW flow register."""
 
+import json
 from decimal import Decimal, localcontext
 from html import escape
 from urllib.parse import urlencode
@@ -25,7 +26,7 @@ REPORT_STATUS = {
     "failed": "보고서 생성 실패",
     "retry_required": "현재 입력으로 보고서 재생성 필요",
 }
-ACTIONS = {"add": "등록", "edit": "수정", "delete": "삭제"}
+ACTIONS = {"add": "등록", "edit": "수정", "delete": "삭제", "reconcile": "구간 검토"}
 
 
 def h(value):
@@ -79,16 +80,21 @@ def _kst(effective):
     return _timestamp(effective).isoformat() if len(effective) > 10 else effective
 
 
+def _event_actions(row):
+    return " ".join(
+        f'<a href="/{action}?{h(urlencode({"id": row["record_id"]}))}">{ACTIONS[action]}</a>'
+        for action in ("edit", "delete")
+    )
+
+
 def _event(row):
     runs = row.get("selected_runs")
     run_label = f" · 실행 {h(runs[0])} → {h(runs[1])}" if runs else ""
     kind = row["classification"]
     start, end = pair(row)
     amount_class = "in" if kind in INBOUND else "out"
-    actions = "".join(
-        f'<a href="/{action}?{h(urlencode({"id": row["record_id"]}))}">{ACTIONS[action]}</a>'
-        for action in ("edit", "delete")
-    )
+    prior = row.get("bound_runs")
+    binding = f"<dt>기존 관측 실행</dt><dd>{h(' → '.join(prior))}</dd>" if prior and prior != runs else ""
     return f"""<article class="event">
 <div class="event-top"><div><strong>{h(CLASSIFICATIONS[kind])}</strong><br>
 <span class="muted">{h(row["record_id"])}</span></div>
@@ -97,9 +103,10 @@ def _event(row):
  · {h(VERIFICATION[row["verification_status"]])}</p>
 <details><summary>관측 구간 및 증빙</summary>
 <dl><dt>시작 · 종료 (KST)</dt><dd>{h(start.isoformat())} → {h(end.isoformat())}{run_label}</dd>
+{binding}
 <dt>구간 상태</dt><dd>{h(INTERVAL_STATUS.get(row["interval_status"], "확인 필요"))}</dd>
 <dt>출처</dt><dd>{h(row["source"])}</dd><dt>메모</dt><dd>{h(row["description"])}</dd></dl>
-</details><div class="actions">{actions}</div></article>"""
+</details><div class="actions">{_event_actions(row)}</div></article>"""
 
 
 def report_status(report, csrf):
@@ -135,7 +142,7 @@ def register_page(state, filters, csrf):
         for label, value in zip(("유입", "유출", "순유입"), totals)
     )
     events = "".join(map(_event, rows)) or "<p class='notice'>조건에 맞는 외부 자금 내역이 없습니다.</p>"
-    return f"""{report_status(state["report"], csrf)}
+    return f"""{report_status(state["report"], csrf)}{_reconciliation_queue(state["reconciliation"])}
 <section class="panel">
 <div class="heading"><h2>등록 내역</h2><a class="button" href="/add">외부 자금 등록</a></div>
 <form class="filters" method="get" action="/">
@@ -148,6 +155,87 @@ def register_page(state, filters, csrf):
 <p class="notice">유효한 등록부에 외부 자금 내역이 없는 적용 구간은 0원으로 가정합니다.
 증권사 거래 내역 전체를 대조한 결과는 아닙니다.</p></section>
 <section class="events" aria-label="외부 자금 내역">{events}</section>"""
+
+
+def _review_blockers(item):
+    blockers = []
+    if not item["runs"]:
+        blockers.append("현재 시작·종료 관측을 찾을 수 없습니다. 선택 관측과 수집 기록을 확인하세요.")
+    elif not item["calendar_ok"]:
+        blockers.append("검증된 수집 일정과 관측이 필요합니다. 빠진 일정이나 관측을 확인하세요.")
+    if item["overlap"]:
+        blockers.append("새 관측 시각과 겹치는 기존 증빙을 먼저 정정하세요.")
+    if any(event["verification_status"] == "pending" for event in item["events"]):
+        blockers.append("증빙 확인 대기 중인 거래를 먼저 수정하거나 삭제하세요.")
+    if any(event["interval_status"] == "awaiting_selected_interval" for event in item["events"]):
+        blockers.append("관측이 변경된 거래의 증빙과 관측 순서를 다시 확인한 후 정정하세요.")
+    return blockers
+
+
+def _review_marker(item):
+    marker = item["marker"]
+    if marker is None:
+        return ""
+    status = "불완전한 구간 증빙" if marker["classification"] == "incomplete" else "관측 변경으로 재검토가 필요한 구간 증빙"
+    return f'<p>{status} · {h(marker["record_id"])}</p>'
+
+
+def _reconciliation_queue(items):
+    if not items:
+        return ""
+    entries = []
+    for item in items:
+        marker = item["marker"]
+        actions = (
+            f'<a class="button secondary" href="/reconcile?{h(urlencode({"id": marker["record_id"]}))}">구간 검토</a>'
+            if marker else "".join(
+                f'<div><strong>{h(row["record_id"])}</strong><div class="actions">{_event_actions(row)}</div></div>'
+                for row in item["events"]
+                if row["verification_status"] == "pending" or row["interval_status"] == "awaiting_selected_interval"
+            )
+        )
+        reasons = "".join(f'<p class="muted">{h(reason)}</p>' for reason in _review_blockers(item))
+        entries.append(f'<article class="event"><strong>{h(" → ".join(item["interval"]))} (KST)</strong>'
+                       f'{_review_marker(item)}{reasons}{actions}</article>')
+    return (f'<section class="panel"><h2>확인이 필요한 구간</h2>'
+            f'<div class="events">{"".join(entries)}</div></section>')
+
+
+def _observations(interval, runs):
+    if not runs:
+        return '<p class="notice">현재 선택된 관측 구간을 확인할 수 없습니다.</p>'
+    return f"""<dl><dt>현재 시작 관측 (KST)</dt><dd>{h(interval[0])} · 실행 {h(runs[0])}</dd>
+<dt>현재 종료 관측 (KST)</dt><dd>{h(interval[1])} · 실행 {h(runs[1])}</dd></dl>"""
+
+
+def reconciliation_page(item, revision, request_id, csrf):
+    """Render current identities, affected evidence and the explicit whole-interval review."""
+    marker, events = item["marker"], item["events"]
+    blockers = _review_blockers(item)
+    prior = marker.get("bound_runs")
+    prior_runs = f' · 실행 {h(" → ".join(prior))}' if prior else ""
+    previous = f'<p class="muted">등록된 구간 (KST) {h(" → ".join(item["previous"]))}{prior_runs}</p>'
+    event_list = "".join(map(_event, events)) or '<p>등록된 외부 자금 거래가 없습니다.</p>'
+    body = f"""<section class="panel">{_review_marker(item)}{previous}
+{_observations(item["interval"], item["runs"])}</section>
+<section class="panel"><h2>구간에 등록된 거래 {len(events)}건</h2>
+<p class="muted">입금과 출금이 상쇄되어도 각 거래를 증빙과 대조하세요.
+관측 사이 또는 시점 미확인 거래가 있으면 구간 수익률은 N/A입니다.</p>
+<div class="events">{event_list}</div></section>"""
+    if blockers:
+        return body + ''.join(f'<p class="notice">{h(reason)}</p>' for reason in blockers)
+    event_ids = json.dumps([row["record_id"] for row in events], ensure_ascii=False)
+    opening, closing = item["runs"]
+    assertion = ("현재 관측 구간의 전체 증빙을 대조했고 위 목록이 모든 외부 자금 거래를 포함함을 확인했습니다."
+                 if events else "현재 관측 구간의 전체 증빙을 대조했고 외부 자금 거래가 0건임을 확인했습니다.")
+    return body + f"""<form class="panel stack" method="post" action="/preview">
+{hidden(action="reconcile", record_id=marker["record_id"], request_id=request_id, input_revision=revision,
+         opening_run_id=opening, closing_run_id=closing, event_ids=event_ids, csrf=csrf)}
+{_input("review_ref", "전체 대조 증빙 참조 ID")}
+<p class="muted">영문자와 숫자, 점, 밑줄, 하이픈으로 작성한 내부 참조 ID를 사용하세요.</p>
+{_input("correction_reason", "정정 사유", maxlength=1024)}
+<label class="check"><input type="checkbox" name="reviewed" value="yes" required>{assertion}</label>
+<div class="actions"><button>검토 화면으로</button><a href="/">취소</a></div></form>"""
 
 
 def _event_fields(row, intervals):
@@ -193,8 +281,7 @@ def form_page(action, row, state, request_id, csrf):
 <div class="actions"><button>검토 화면으로</button><a href="/">취소</a></div></form>"""
 
 
-def confirmation_page(change, plan, fields, signature, csrf):
-    """Render the exact validated proposal and require an explicit POST confirmation."""
+def _event_confirmation(change, plan):
     event = change.event or {}
     labels = {
         "classification": "유형", "amount_krw": "부호 포함 금액 (원)", "effective_at": "유효 시각 (KST)",
@@ -217,9 +304,29 @@ def confirmation_page(change, plan, fields, signature, csrf):
 {rows}<dt>경계 순서</dt><dd>{h(ordering)}</dd>
 <dt>선택한 관측 실행</dt><dd>{h(runs or "—")} {h(status)}</dd>
 <dt>정정 사유</dt><dd>{h(change.correction_reason or "—")}</dd>
-<dt>영향 받는 기록</dt><dd>{h(affected)}</dd></dl></section>
-<form class="panel stack" method="post" action="/apply">
+<dt>영향 받는 기록</dt><dd>{h(affected)}</dd></dl></section>"""
+
+
+def _reconciliation_confirmation(change, plan):
+    ids = "".join(f"<li>{h(event_id)}</li>" for event_id in plan["reviewed_event_ids"])
+    evidence = f"<ul>{ids}</ul>" if ids else "<p>외부 자금 거래 0건을 확인했습니다.</p>"
+    return f"""<section class="panel">
+{_observations(plan["reviewed_interval"], plan["selected_runs"])}
+<dl><dt>구간 증빙 ID</dt><dd>{h(change.record_id)}</dd>
+<dt>전체 대조 증빙 참조 ID</dt><dd>{h(change.review_ref)}</dd>
+<dt>정정 사유</dt><dd>{h(change.correction_reason)}</dd></dl>
+<h2>확인한 전체 거래 목록</h2>{evidence}</section>"""
+
+
+def confirmation_page(change, plan, fields, signature, csrf):
+    """Render the exact validated proposal and require an explicit POST confirmation."""
+    if change.action == "reconcile":
+        details = _reconciliation_confirmation(change, plan)
+        approval = "위 관측과 전체 거래 목록, 증빙 참조 및 정정 사유를 확인하고 구간 증빙의 저장을 승인합니다."
+    else:
+        details = _event_confirmation(change, plan)
+        approval = f"위 {ACTIONS[change.action]} 내용과 관련 과거 증빙의 정정을 확인하고 승인합니다."
+    return f"""{details}<form class="panel stack" method="post" action="/apply">
 {hidden(**fields, plan_id=plan["plan_id"], approval=signature, csrf=csrf)}
-<label class="check"><input type="checkbox" name="confirmed" value="yes" required>
-위 {h(ACTIONS[change.action])} 내용과 관련 과거 증빙의 정정을 확인하고 승인합니다.</label>
+<label class="check"><input type="checkbox" name="confirmed" value="yes" required>{h(approval)}</label>
 <div class="actions"><button>{h(ACTIONS[change.action])} 확정</button><a href="/">취소</a></div></form>"""

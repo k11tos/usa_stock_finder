@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import stat
+from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -15,11 +16,12 @@ from uuid import uuid4
 from krw_report_runner import newer_report_exists
 from tools.broker_equity import parse_broker_equity
 from tools.krw_flow_evidence import (
-    IDENTIFIER, FlowChange, FlowReconciliation, apply_event_bindings, change_rows, event_bindings, pair,
-    read_rows, reconcile_rows, selected_runs, selection_changed, write_rows,
+    IDENTIFIER, FlowChange, FlowReconciliation, apply_event_bindings, change_rows, event_bindings, needs_reconciliation,
+    pair, read_rows, reconcile_rows, reconciliation_interval, reconciliation_overlap, selected_runs,
+    selection_changed, write_rows,
 )
 from tools.krw_flow_journal import FlowJournal, digest, encode_json, journal_path
-from tools.krw_twr import OperatorFlowPolicy, load_external_flow_ledger, load_observation_calendar
+from tools.krw_twr import ATTESTATIONS, OperatorFlowPolicy, load_external_flow_ledger, load_observation_calendar
 from tools.performance_report import DEFAULT_BENCHMARKS, KrwReportInputs, build_report
 from tools.report_publication import publish_report
 from tools.reviewed_csv import LOCK_TIMEOUT, read_locked, reader_lock, validated_copy, writer_lock
@@ -91,6 +93,33 @@ def _event_status(rows, selected, calendar, bindings):
         else:
             status[key] = "selected_interval"
     return status
+
+
+def _reconciliation_queue(records, selected, calendar, bindings):
+    grouped = defaultdict(list)
+    for row in records:
+        grouped[pair(row)].append(row)
+    queue = []
+    for previous, group in sorted(grouped.items(), reverse=True):
+        marker = next((row for row in group if needs_reconciliation(row, selected, bindings)), None)
+        events = [row for row in group if row["classification"] not in ATTESTATIONS]
+        if marker is None and not any(
+            row["verification_status"] == "pending" or row["interval_status"] == "awaiting_selected_interval"
+            for row in events
+        ):
+            continue
+        current = reconciliation_interval(marker, selected) if marker else previous
+        runs = selected.get(current)
+        queue.append({
+            "marker": marker, "previous": [stamp.isoformat() for stamp in previous],
+            "interval": [stamp.isoformat() for stamp in current], "runs": runs,
+            "calendar_ok": runs is not None and not calendar.interval_reason(*current),
+            "overlap": marker is not None and reconciliation_overlap(records, marker, current),
+            "events": events if current == previous else [
+                *events, *(row for row in grouped.get(current, []) if row["classification"] not in ATTESTATIONS),
+            ],
+        })
+    return queue
 
 
 def _identity(inputs, observations, paths, policy):
@@ -233,14 +262,17 @@ class FlowRegister:
             _input_revision(inputs, self.paths, self.policy), asdict(change), digest(proposed),
         ]))
         original = read_rows(inputs.ledger)
-        affected = sorted(key for key in original.keys() | rows.keys() if original.get(key) != rows.get(key))
+        affected = {key for key in original.keys() | rows.keys() if original.get(key) != rows.get(key)}
+        if isinstance(change, FlowReconciliation):
+            affected.add(change.record_id)
         plan = {
-            "plan_id": token, "revision": inputs.revision, "affected_records": affected,
+            "plan_id": token, "revision": inputs.revision, "affected_records": sorted(affected),
             "interval_status": {key: statuses[key] for key in affected if key in statuses},
             "selected_runs": chosen_runs,
         }
         if isinstance(change, FlowReconciliation):
             plan["reviewed_event_ids"] = list(change.event_ids)
+            plan["reviewed_interval"] = [stamp.isoformat() for stamp in pair(rows[change.record_id])]
         return proposed, plan
 
     def preview(self, change: FlowChange | FlowReconciliation, *, expected_input_revision=None,
@@ -255,22 +287,30 @@ class FlowRegister:
                 raise ValueError("Choose the exact current selected opening and closing observations.")
             return plan
 
-    def list(self, *, include_intervals=False, read_only=False):
+    def list(self, *, include_intervals=False, include_reconciliation=False, read_only=False):
         with self._locked_inputs(read_only=read_only) as (inputs, _, __):
             report_inputs = _report_inputs(inputs, self.policy)
             if inputs.ledger is not None and report_inputs.ledger.warnings:
                 raise ValueError("Current ledger is invalid.")
             rows = read_rows(inputs.ledger)
             selected = selected_runs(report_inputs.observations)
-            statuses = _event_status(rows, selected, report_inputs.calendar, event_bindings(inputs.entries))
+            bindings = event_bindings(inputs.entries)
+            statuses = _event_status(rows, selected, report_inputs.calendar, bindings)
             result = {
                 "initialized": inputs.ledger is not None, "revision": inputs.revision,
                 "report": self._status(inputs),
                 "records": [{**row, "interval_status": statuses[key], "selected_runs": selected.get(pair(row))}
                             for key, row in rows.items()],
             }
-            if include_intervals:
+            if include_intervals or include_reconciliation:
                 result["input_revision"] = _input_revision(inputs, self.paths, self.policy)
+            if include_reconciliation:
+                for row in result["records"]:
+                    row["bound_runs"] = bindings.get(row["record_id"])
+                result["reconciliation"] = _reconciliation_queue(
+                    result["records"], selected, report_inputs.calendar, bindings,
+                )
+            if include_intervals:
                 result["intervals"] = [
                     {"start": start.isoformat(), "end": end.isoformat(), "runs": runs,
                      "calendar_covered": not report_inputs.calendar.interval_reason(start, end)}
@@ -299,7 +339,7 @@ class FlowRegister:
         with writer_lock(self.paths.output / "scheduled-report", "Scheduled report", timeout=LOCK_TIMEOUT):
             yield
 
-    def apply(self, change: FlowChange | FlowReconciliation, plan_id: str):
+    def apply(self, change: FlowChange | FlowReconciliation, plan_id: str, *, expected_input_revision=None):
         """Commit a confirmed preview and regenerate while owning publication."""
         with self._report_lock():
             with self._locked_inputs() as (inputs, journal, previous):
@@ -308,6 +348,9 @@ class FlowRegister:
                         if entry["change"] != asdict(change):
                             raise ValueError("Request ID already belongs to a different change.")
                         return {"duplicate": True, "revision": inputs.revision, "report": self._status(inputs)}
+                if (expected_input_revision is not None
+                        and expected_input_revision != _input_revision(inputs, self.paths, self.policy)):
+                    raise ValueError("Stale form. Reload current evidence and preview the change again.")
                 proposed, plan = self._plan(inputs, change)
                 if plan_id != plan["plan_id"]:
                     raise ValueError("Stale or missing plan ID. Preview and confirm the change again.")

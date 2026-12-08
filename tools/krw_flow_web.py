@@ -25,7 +25,7 @@ from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
 from tools import krw_flow_web_views as views
-from tools.krw_flow_evidence import FlowChange
+from tools.krw_flow_evidence import FlowChange, FlowReconciliation
 from tools.krw_flow_register import FlowRegister, RegisterPaths
 from tools.krw_twr import INBOUND, OUTBOUND, OperatorFlowPolicy
 from tools.reviewed_csv import writer_lock
@@ -40,6 +40,7 @@ EVENT_FIELDS = (
     "amount_krw", "effective_at", "classification", "timing", "source", "description", "verification_status",
 )
 EVENT_KEYS = {*EVENT_FIELDS, "interval", "boundary_order"}
+REVIEW_KEYS = {"opening_run_id", "closing_run_id", "event_ids", "review_ref", "reviewed"}
 CSS = Path(__file__).with_name("krw_flow_web.css")
 LOCAL_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?")
 
@@ -81,6 +82,8 @@ def _filters(query):
 
 def _change(fields):
     action = fields.get("action")
+    if action == "reconcile":
+        return _reconciliation(fields)
     if action not in views.ACTIONS:
         raise FormError("지원하지 않는 작업입니다.")
     expected = FORM_KEYS if action == "delete" else FORM_KEYS | EVENT_KEYS
@@ -101,12 +104,34 @@ def _change(fields):
                       fields["correction_reason"] or None)
 
 
+def _reconciliation(fields):
+    if (fields.keys() != FORM_KEYS | REVIEW_KEYS or fields["reviewed"] != "yes"
+            or any(len(value) > 1024 or "\x00" in value for key, value in fields.items() if key != "event_ids")):
+        raise FormError("전체 거래 목록과 구간 증빙을 확인해 주세요.")
+    try:
+        event_ids = json.loads(fields["event_ids"])
+    except (ValueError, RecursionError) as exc:
+        raise FormError("구간의 거래 목록을 확인해 주세요.") from exc
+    return FlowReconciliation(
+        request_id=fields["request_id"], record_id=fields["record_id"], opening_run_id=fields["opening_run_id"],
+        closing_run_id=fields["closing_run_id"], event_ids=event_ids, review_ref=fields["review_ref"],
+        correction_reason=fields["correction_reason"], reviewed=True,
+    )
+
+
 def _validation_message(error):
     message = str(error)
     for parts, translated in (
         (("Stale", "exact current selected"), "관측 또는 등록부가 바뀌었습니다. 목록에서 다시 검토해 주세요."),
         (("already exists", "already belongs"), "이미 사용한 거래 또는 작업 ID입니다. 등록 내역을 확인해 주세요."),
         (("explicit correction reason",), "검증된 기록을 정정하려면 정정 사유를 입력해 주세요."),
+        (("evidence reference",), "전체 대조 증빙의 내부 참조 ID를 확인해 주세요."),
+        (("explicit review and a correction reason", "nonblank correction reason"), "전체 거래를 확인하고 정정 사유를 입력해 주세요."),
+        (("match every registered event", "unique event IDs"), "누락이나 중복 없이 구간의 모든 거래를 확인해 주세요."),
+        (("pending or superseded event",), "대기 중이거나 관측이 바뀐 거래를 먼저 정정해 주세요."),
+        (("valid observation calendar",), "검증된 수집 일정과 정확한 시작·종료 관측을 확인해 주세요."),
+        (("overlapping evidence", "Current ledger is invalid"), "겹치거나 충돌하는 등록부 증빙을 먼저 정정해 주세요."),
+        (("superseded or incomplete attestation ID",), "구간 증빙의 상태가 바뀌었습니다. 목록을 새로 확인해 주세요."),
         (("ordering",), "선택한 경계에 맞는 실제 반영 순서를 확인해 주세요."),
         (("amount", "cash classification"), "유형과 금액의 부호를 확인해 주세요."),
         (("no event change",), "변경 사항이 없습니다."),
@@ -155,7 +180,7 @@ class FlowApplication:
         if path == "/":
             filters = _filters(query)
             try:
-                state = self.register.list(read_only=True)
+                state = self.register.list(include_reconciliation=True, read_only=True)
             except (OSError, ValueError, csv.Error) as exc:
                 logging.warning("KRW register read failed (%s)", type(exc).__name__)
                 body = ('<p class="notice">등록부를 읽을 수 없습니다. 운영자에게 저장 상태와 입력 파일 확인을 요청하세요.</p>'
@@ -168,9 +193,18 @@ class FlowApplication:
         fields = _fields(query)
         if fields.keys() != (set() if action == "add" else {"id"}):
             raise FormError("거래 ID를 확인해 주세요.")
-        state = self.register.list(include_intervals=True, read_only=True)
+        reviewing = action == "reconcile"
+        state = self.register.list(include_intervals=not reviewing, include_reconciliation=reviewing, read_only=True)
         if not state["initialized"]:
             return 409, "등록부 초기화 필요", '<p>운영 문서에 따라 등록부를 초기화해 주세요.</p>'
+        if reviewing:
+            item = next((item for item in state["reconciliation"]
+                         if item["marker"] and item["marker"]["record_id"] == fields["id"]), None)
+            if item is None:
+                return 404, "검토할 구간을 찾을 수 없습니다", '<p><a href="/">등록 목록 열기</a></p>'
+            return 200, "외부 자금 구간 검토", views.reconciliation_page(
+                item, state["input_revision"], uuid4().hex, self.csrf,
+            )
         row = next((row for row in state["records"]
                     if row["record_id"] == fields.get("id") and row["classification"] in INBOUND | OUTBOUND), {})
         if action != "add" and not row:
@@ -191,7 +225,8 @@ class FlowApplication:
             change = _change(fields)
             try:
                 plan = self.register.preview(change, expected_input_revision=fields["input_revision"],
-                                             require_selected=change.event is not None)
+                                             require_selected=isinstance(change, FlowChange)
+                                             and change.event is not None)
             except ValueError as exc:
                 conflict = str(exc).startswith(("Stale", "Event ID already"))
                 raise FormError(_validation_message(exc), status=409 if conflict else 400) from exc
@@ -206,12 +241,14 @@ class FlowApplication:
                 or not hmac.compare_digest(signature, self.approval(fields, plan_id))):
             return 403, "변경 승인이 필요합니다", '<p><a href="/">목록에서 다시 검토하기</a></p>'
         try:
-            result = self.register.apply(change, plan_id)
+            result = self.register.apply(change, plan_id, expected_input_revision=fields["input_revision"])
         except ValueError as exc:
             if str(exc).startswith("Stale"):
                 return 409, "변경 내용 충돌", '<p>관측 또는 등록부가 바뀌었습니다. <a href="/">다시 검토하세요.</a></p>'
             raise
-        title = "이미 저장된 요청" if result["duplicate"] else "거래 변경 저장 완료"
+        title = "구간 증빙 저장 완료" if change.action == "reconcile" else "거래 변경 저장 완료"
+        if result["duplicate"]:
+            title = "이미 저장된 요청"
         return self.result(result["report"], title)
 
     def result(self, report, title):

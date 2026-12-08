@@ -1,8 +1,16 @@
 # Private KRW flow management
 
-The Korean management screen uses the [operator flow register](krw_operator_flow_register.md) for preview, confirmation, audit, recovery and offline report regeneration. Register proofs reference the operator's private evidence. Use the same stable transaction ID for each event. Keep prior completeness reconciliation in the reviewed CLI workflow.
+The Korean management screen uses the [operator flow register](krw_operator_flow_register.md) for preview, confirmation, audit, recovery and offline report regeneration. Register proofs reference the operator's private evidence. Use the same stable transaction ID for each event.
 
 On the management page, choose the exact opening and closing observations, enter the actual KST time or date and review the signed KRW amount. Boundary timing requires independent confirmation of the order of valuation and cash movement. Record uncertain order as 미확인. A confirmed save can leave the report pending or failed. Refresh the list to see the current state, or choose 보고서 재생성 to recover an interrupted change and regenerate. A successfully generated report can still contain unavailable interval returns, benchmarks or excess returns. A scheduled strict report can supersede the operator report and cause the management screen to offer regeneration.
+
+## Reconcile an interval
+
+1. Open **확인이 필요한 구간**. Entries show incomplete attestations and trades whose evidence is pending or whose selected observations have changed. Correct or delete each unresolved trade after checking private evidence. The correction's audit entry retains the old values, and affected completeness evidence stays pending until review.
+2. Open **구간 검토**. Check both current observation timestamps and run IDs against the evidence, then compare every registered trade with the source. Review each contribution and withdrawal even when their net amount is zero. For an empty interval, confirm zero external trades against the full interval evidence.
+3. Enter an internal evidence reference and the correction reason, check the whole-interval review, and preview. Check the exact observation identities, reviewed event IDs, reference and reason again before approving. **구간 증빙 저장 완료** confirms the ledger write. The report status below it shows publication success, pending generation or failure. Use **보고서 재생성** to retry a failed report. Intraday and unknown timing still leave exact TWR unavailable.
+
+Valid assumed-zero intervals need no routine review. If a previously reconciled attestation's selected run changes, the page shows the previous binding and requires review against the current pair. When an exact timestamp shifts, review uses the current consecutive pair for the same opening and closing KST dates. Existing overlapping records, superseded trade evidence, missing observations and unverified calendar coverage block confirmation until the underlying evidence is corrected. Each successful review preserves the previous attestation and observation binding in the private journal.
 
 ## Hosting and access
 
@@ -61,6 +69,6 @@ The service checks the expected host, exact HTTPS Origin and a CSRF token. A sec
 
 ## Local verification
 
-Use the synthetic exercise in the register docs to generate observations, calendar and ledger in a temporary tree. Run the standalone example with that tree and a private local TLS proxy. Check authenticated list, preview and confirmation at a 390 px viewport, unauthorized reads and writes, a failed generation and retry, and the report link. Verify that the service cannot write to the observation and calendar mounts and cannot reach the network. Verify that both report entry points show the same operator report identity, and that a concurrent scheduled report uses the same publication lock.
+Use the synthetic exercise in the register docs to generate observations, calendar and ledger in a temporary tree. Run the standalone example with that tree and a private local TLS proxy. At a 390 px viewport, check the list, review detail, preview and confirmation without horizontal overflow. Exercise both reviewed zero and offsetting trades. Check unauthorized reads and writes, a failed generation and retry, and the report link. Verify that the service cannot write to the observation and calendar mounts and cannot reach the network. Verify that both report entry points show the same operator report identity, and that a concurrent scheduled report uses the same publication lock.
 
 For an approved future installation, verify the actual private interface, image digest, permissions, mounted paths, report contract and cutover before opening access. Stopping the standalone service and removing its proxy route withdraws management access. Keep the ledger and audit journal together and use the register's compensating-change or recovery procedure for any already recorded change.
