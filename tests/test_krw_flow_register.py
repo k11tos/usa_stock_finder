@@ -17,7 +17,7 @@ from tests.test_krw_report_runner import DAY, RUN, FixedTime
 from tests.test_krw_twr import attestation, flow, snapshot, stamp, write_csv, write_test_calendar
 from tools import krw_benchmarks, krw_flow_journal, krw_flow_register, manage_krw_flows, update_krw_external_flows
 from tools.broker_equity import HEADERS
-from tools.krw_flow_evidence import FlowChange
+from tools.krw_flow_evidence import FlowChange, FlowReconciliation
 from tools.krw_flow_register import FlowRegister, RegisterPaths
 from tools.krw_twr import FLOW_HEADERS, OperatorFlowPolicy
 from tools.reviewed_csv import writer_lock
@@ -414,3 +414,242 @@ def test_scheduled_report_rejects_reviewed_flow_bound_to_superseded_run(register
     assert ("flow_pending", "2026-01-01", DAY) in updated.evidence_issues
     assert any("superseded selected observation" in warning for warning in latest["data_quality_warnings"])
     assert register.paths.ledger.read_bytes() == original
+
+
+def reconciliation(*event_ids, record_id="coverage-2", request_id="reconcile-2"):
+    return FlowReconciliation(
+        request_id=request_id, record_id=record_id,
+        opening_run_id="20260101_160000", closing_run_id=RUN,
+        event_ids=list(event_ids), review_ref="synthetic-broker-statement",
+        correction_reason="Rechecked the entire interval after correcting the event evidence", reviewed=True,
+    )
+
+
+def incomplete(**overrides):
+    return attestation(classification="incomplete", verification_status="pending", **overrides)
+
+
+def test_pending_event_edit_requires_explicit_reconciliation_and_regenerates(register):
+    seed(register, [])
+    apply(register, event(verification_status="pending"))
+    apply(register, event("correct-pending", amount=40, action="edit"))
+    assert summary(register)["cumulative_return_pct"] is None
+    before = register.paths.ledger.read_bytes()
+    unchanged_event = next(row for row in register.list()["records"] if row["record_id"] == "transfer-1")
+    change = reconciliation("transfer-1", record_id="operator-incomplete-correct-pending")
+    plan = register.preview(change)
+    assert plan["selected_runs"] == [change.opening_run_id, change.closing_run_id]
+    assert plan["reviewed_event_ids"] == ["transfer-1"]
+    assert register.paths.ledger.read_bytes() == before
+    assert register.apply(change, plan["plan_id"])["report"]["generation_status"] == "published"
+
+    result = summary(register)
+    assert result["returns_validated"] and result["cumulative_return_pct"] == 20
+    assert result["interval_return_counts"]["verified_nonzero"] == 1
+    event_row, complete = register.list()["records"]
+    assert event_row == unchanged_event
+    assert complete["record_id"] == change.record_id
+    assert (complete["classification"], complete["verification_status"]) == ("complete", "verified")
+    assert complete["source"] == f"review={change.review_ref}"
+    entry = krw_flow_journal.FlowJournal(register.paths.ledger).entries()[-1]
+    assert entry["before_csv"].encode() == before
+    assert entry["after_csv"].encode() == register.paths.ledger.read_bytes()
+    assert entry["change"]["correction_reason"] == change.correction_reason
+    assert entry["change"]["event_ids"] == ["transfer-1"]
+    assert entry["change"]["reviewed"] is True
+    assert entry["plan"] == plan
+
+
+def test_deleted_pending_event_requires_reviewed_zero_in_cli(register, capsys, monkeypatch):
+    seed(register, [])
+    apply(register, event(verification_status="pending"))
+    apply(register, FlowChange("delete", "remove-pending", "transfer-1"))
+    assert summary(register)["cumulative_return_pct"] is None
+    register.retry()
+    assert summary(register)["cumulative_return_pct"] is None
+
+    change = reconciliation(record_id="operator-incomplete-remove-pending")
+    base = cli_prefix(register)
+    options = [
+        "--request-id", change.request_id, "--record-id", change.record_id,
+        "--opening-run-id", change.opening_run_id, "--closing-run-id", change.closing_run_id,
+        "--review-ref", change.review_ref, "--correction-reason", change.correction_reason,
+    ]
+    for incomplete_options in ([*options, "--zero"], [*options, "--reviewed"]):
+        with pytest.raises(SystemExit) as invalid:
+            manage_krw_flows.main([*base, "reconcile", "--preview", *incomplete_options])
+        assert invalid.value.code == 2
+    capsys.readouterr()
+    options += ["--reviewed", "--zero"]
+    assert manage_krw_flows.main([*base, "reconcile", "--preview", *options]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["reviewed_event_ids"] == []
+    assert manage_krw_flows.main([*base, "reconcile", *options, "--plan-id", plan["plan_id"]]) == 0
+    assert json.loads(capsys.readouterr().out)["report"]["generation_status"] == "published"
+    result = summary(register)
+    assert result["returns_validated"] and result["cumulative_return_pct"] == 60
+    assert result["interval_return_counts"]["verified_zero"] == 1
+
+    monkeypatch.setattr(runner, "datetime", FixedTime)
+    strict = runner.run_krw_report(RUN, DAY, output=register.paths.output.with_name("strict"), benchmarks=[])
+    assert strict.summary["returns_validated"] and strict.summary["cumulative_return_pct"] == 60
+    replacement = "20260102_155900"
+    write_csv(register.paths.snapshots, HEADERS, [
+        snapshot(1, 100, run_id=change.opening_run_id), snapshot(2, 160, run_id=replacement),
+    ])
+    register.retry()
+    assert summary(register)["cumulative_return_pct"] is None
+    strict = runner.run_krw_report(replacement, DAY, output=register.paths.output.with_name("strict"), benchmarks=[])
+    assert strict.summary["returns_validated"] is False
+
+
+def test_verified_interval_corrected_then_reconciled(register):
+    record_id = flow(50)["record_id"]
+    seed(register, [flow(50), attestation()])
+    original = register.paths.ledger.read_bytes()
+    register.retry()
+    assert summary(register)["returns_validated"] and summary(register)["cumulative_return_pct"] == 10
+    correction = event("correct-reviewed", amount=40, action="edit", record_id=record_id)
+    apply(register, replace(correction, correction_reason="Corrected original reviewed deposit amount"))
+    assert summary(register)["cumulative_return_pct"] is None
+    apply(register, reconciliation(record_id, record_id="coverage-2"))
+    assert summary(register)["returns_validated"] and summary(register)["cumulative_return_pct"] == 20
+    entries = krw_flow_journal.FlowJournal(register.paths.ledger).entries()
+    assert len(entries) == 2
+    assert entries[0]["before_csv"].encode() == original
+    assert entries[1]["before_csv"] == entries[0]["after_csv"]
+
+
+def test_reviewed_nonzero_events_are_preserved_when_net_amount_is_zero(register, capsys):
+    seed(register, [incomplete(), flow(50), flow(-50)])
+    change = reconciliation(flow(50)["record_id"], flow(-50)["record_id"])
+    base = cli_prefix(register)
+    options = [
+        "--request-id", change.request_id, "--record-id", change.record_id,
+        "--opening-run-id", change.opening_run_id, "--closing-run-id", change.closing_run_id,
+        "--review-ref", change.review_ref, "--correction-reason", change.correction_reason, "--reviewed",
+        "--event-id", change.event_ids[0], "--event-id", change.event_ids[1],
+    ]
+    assert manage_krw_flows.main([*base, "reconcile", "--preview", *options]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert manage_krw_flows.main([*base, "reconcile", *options, "--plan-id", plan["plan_id"]]) == 0
+    result = summary(register)
+    assert result["returns_validated"] and result["cumulative_return_pct"] == 60
+    assert result["interval_return_counts"]["verified_nonzero"] == 1
+    assert result["interval_return_counts"]["verified_zero"] == 0
+
+
+@pytest.mark.parametrize(("timing", "effective"), [
+    ("unknown", "2026-01-02"),
+    ("intraday", "2026-01-02T12:30:00+09:00"),
+])
+def test_reconciliation_preserves_unavailable_timing(register, timing, effective):
+    row = flow(50, timing, effective_at=effective)
+    seed(register, [incomplete(), row])
+    apply(register, reconciliation(row["record_id"]))
+    result = summary(register)
+    assert result["returns_validated"] is False
+    assert result["cumulative_return_pct"] is None
+    assert any("timing" in reason for reason in result["twr_unavailable_reasons"])
+
+
+@pytest.mark.parametrize(("alteration", "message"), [
+    ({"reviewed": False}, "explicit review"),
+    ({"review_ref": ""}, "evidence reference"),
+    ({"correction_reason": ""}, "correction reason"),
+    ({"event_ids": []}, "match every registered event"),
+    ({"event_ids": ["extra"]}, "match every registered event"),
+    ({"event_ids": ["transfer-1", "transfer-1"]}, "unique event IDs"),
+    ({"opening_run_id": "incorrect"}, "exact current selected"),
+])
+def test_reconciliation_requires_review_and_exact_complete_list(register, alteration, message):
+    seed(register, [incomplete(), flow(50, record_id="transfer-1")])
+    before = register.paths.ledger.read_bytes()
+    with pytest.raises(ValueError, match=message):
+        register.preview(replace(reconciliation("transfer-1"), **alteration))
+    assert register.paths.ledger.read_bytes() == before
+    assert not krw_flow_journal.journal_path(register.paths.ledger).exists()
+
+
+def test_reconciliation_rejects_pending_conflicting_or_already_complete_evidence(register):
+    seed(register, [incomplete(), flow(50, verification_status="pending")])
+    with pytest.raises(ValueError, match="pending or superseded"):
+        register.preview(reconciliation(flow(50)["record_id"]))
+    seed(register, [incomplete(), attestation(record_id="duplicate-coverage")])
+    with pytest.raises(ValueError, match="Current ledger is invalid"):
+        register.preview(reconciliation())
+    seed(register, [attestation()])
+    with pytest.raises(ValueError, match="incomplete attestation"):
+        register.preview(reconciliation())
+
+
+def test_reconciliation_rejects_invalid_calendar_and_observation_gap(register):
+    seed(register, [incomplete(interval_end=stamp(3))])
+    write_csv(register.paths.snapshots, HEADERS,
+              [snapshot(1, 100, run_id="20260101_160000"), snapshot(3, 160, run_id="20260103_160000")])
+    change = replace(reconciliation(), closing_run_id="20260103_160000")
+    write_test_calendar(register.paths.calendar, {1, 2, 3})
+    with pytest.raises(ValueError, match="Missing scheduled observation"):
+        register.preview(change)
+    register.paths.calendar.unlink()
+    with pytest.raises(ValueError, match="valid observation calendar"):
+        register.preview(change)
+
+
+def test_reconciliation_rejects_stale_plan_and_changed_selected_run(register):
+    seed(register, [incomplete()])
+    apply(register, event())
+    change = reconciliation("transfer-1")
+    original = register.paths.ledger.read_bytes()
+    previous_report = summary(register)
+    plan = register.preview(change)
+    with pytest.raises(ValueError, match="Stale or missing plan"):
+        register.apply(change, "")
+    with register.paths.snapshots.open("ab") as handle:
+        handle.write(b"\n")
+    with pytest.raises(ValueError, match="Stale"):
+        register.apply(change, plan["plan_id"])
+    plan = register.preview(change)
+    replacement = "20260102_155900"
+    write_csv(register.paths.snapshots, HEADERS, [
+        snapshot(1, 100, run_id=change.opening_run_id), snapshot(2, 160, run_id=replacement),
+    ])
+    with pytest.raises(ValueError, match="exact current selected"):
+        register.apply(change, plan["plan_id"])
+    with pytest.raises(ValueError, match="pending or superseded"):
+        register.preview(replace(change, closing_run_id=replacement))
+    assert register.paths.ledger.read_bytes() == original
+    assert summary(register) == previous_report
+
+
+@pytest.mark.parametrize("after_csv_replace", [False, True])
+def test_reconciliation_journal_recovery_and_duplicate_requests(register, monkeypatch, after_csv_replace):
+    seed(register, [incomplete()])
+    register.retry()
+    change = reconciliation()
+    plan_id = register.preview(change)["plan_id"]
+    write = krw_flow_journal.replace_bytes
+
+    def interrupt(path, *args):
+        if path != register.paths.ledger:
+            return write(path, *args)
+        if after_csv_replace:
+            write(path, *args)
+        raise OSError("synthetic reconciliation interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(krw_flow_journal, "replace_bytes", interrupt)
+        with pytest.raises(OSError, match="reconciliation interruption"):
+            register.apply(change, plan_id)
+    assert summary(register)["generation_status"] == "pending"
+    restart = FlowRegister(register.paths, register.policy)
+    assert restart.retry()["generation_status"] == "published"
+    assert summary(register)["cumulative_return_pct"] == (60 if after_csv_replace else None)
+
+    result = restart.apply(change, plan_id)
+    assert result["duplicate"] is after_csv_replace
+    assert summary(register)["returns_validated"] and summary(register)["cumulative_return_pct"] == 60
+    assert restart.apply(change, plan_id)["duplicate"]
+    with pytest.raises(ValueError, match="different change"):
+        restart.apply(replace(change, review_ref="different-evidence"), plan_id)
+    assert len(krw_flow_journal.FlowJournal(register.paths.ledger).entries()) == 1

@@ -3,7 +3,7 @@
 import csv
 import io
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 if __package__:
     from .krw_twr import ATTESTATIONS, FLOW_HEADERS, INBOUND, OUTBOUND, _parse_row, _timestamp
@@ -24,6 +24,21 @@ class FlowChange:
     event: dict | None = None
     boundary_order: str | None = None
     correction_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class FlowReconciliation:  # pylint: disable=too-many-instance-attributes
+    """A reviewed enumeration of all cash events for a selected interval."""
+
+    request_id: str
+    record_id: str
+    opening_run_id: str
+    closing_run_id: str
+    event_ids: list[str]
+    review_ref: str
+    correction_reason: str
+    reviewed: bool
+    action: str = field(default="reconcile", init=False)
 
 
 def event_row(change):
@@ -124,6 +139,39 @@ def change_rows(rows, change, owned, used_ids, *, rebound=False):
         coverage.add(pair(existing))
     for interval in sorted(coverage):
         _preserve_coverage(rows, interval, change.request_id)
+
+
+def reconcile_rows(rows, change, selected, calendar, bindings):
+    """Resolve one incomplete attestation after reviewing all of its current evidence."""
+    if change.reviewed is not True or not change.correction_reason:
+        raise ValueError("Reconciliation requires explicit review and a correction reason.")
+    if not isinstance(change.review_ref, str) or not IDENTIFIER.fullmatch(change.review_ref):
+        raise ValueError("Supply an opaque evidence reference for the complete review.")
+    event_ids = change.event_ids
+    if (not isinstance(event_ids, list) or any(not isinstance(value, str) or not value.strip() for value in event_ids)
+            or len(event_ids) != len(set(event_ids))):
+        raise ValueError("Supply an explicit complete list of unique event IDs, or an empty list for reviewed zero.")
+    marker = rows.get(change.record_id) if isinstance(change.record_id, str) else None
+    if marker is None or marker["classification"] != "incomplete":
+        raise ValueError("Reconciliation requires an incomplete attestation ID.")
+    interval = pair(marker)
+    if selected.get(interval) != [change.opening_run_id, change.closing_run_id]:
+        raise ValueError("The interval must match the exact current selected opening and closing runs.")
+    reason = calendar.interval_reason(*interval)
+    if reason:
+        raise ValueError(f"Reconciliation requires valid observation calendar coverage. {reason}")
+    events = {key: row for key, row in rows.items()
+              if row["classification"] not in ATTESTATIONS and pair(row) == interval}
+    if events.keys() != set(event_ids):
+        raise ValueError("The reviewed event list must match every registered event in the interval.")
+    if any(row["verification_status"] != "verified" or selection_changed(row, interval, selected, bindings)
+           for row in events.values()):
+        raise ValueError("Resolve pending or superseded event evidence before reconciling completeness.")
+    rows[change.record_id] = {
+        **marker, "classification": "complete", "verification_status": "verified",
+        "source": f"review={change.review_ref}",
+        "description": "Operator-reconciled external-flow completeness",
+    }
 
 
 def selected_runs(observations):

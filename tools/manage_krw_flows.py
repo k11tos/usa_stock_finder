@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from tools.krw_flow_evidence import BOUNDARY_ORDER, FlowChange
+from tools.krw_flow_evidence import BOUNDARY_ORDER, FlowChange, FlowReconciliation
 from tools.krw_flow_register import FlowRegister, RegisterPaths
 from tools.krw_twr import INBOUND, OUTBOUND, OperatorFlowPolicy
 
@@ -23,7 +23,27 @@ def _change_args(parser):
     parser.add_argument("--verification-status", choices=("verified", "pending"))
 
 
+def _reconciliation_args(parser):
+    parser.add_argument("--request-id", required=True)
+    parser.add_argument("--record-id", required=True, help="ID of the incomplete attestation.")
+    parser.add_argument("--opening-run-id", required=True)
+    parser.add_argument("--closing-run-id", required=True)
+    parser.add_argument("--review-ref", required=True, help="Opaque reference to the private evidence.")
+    parser.add_argument("--correction-reason", required=True)
+    parser.add_argument("--reviewed", action="store_true", required=True, help="Confirm review of the whole interval.")
+    events = parser.add_mutually_exclusive_group(required=True)
+    events.add_argument("--zero", action="store_true", help="Confirm the complete event list is empty.")
+    events.add_argument("--event-id", action="append", help="Repeat for every event, including offsetting events.")
+
+
 def _change(args):
+    if args.action == "reconcile":
+        return FlowReconciliation(
+            request_id=args.request_id, record_id=args.record_id,
+            opening_run_id=args.opening_run_id, closing_run_id=args.closing_run_id,
+            event_ids=args.event_id or [], review_ref=args.review_ref,
+            correction_reason=args.correction_reason, reviewed=args.reviewed,
+        )
     event = {key: getattr(args, key) for key in (
         "interval_start", "interval_end", "effective_at", "amount_krw",
         "classification", "timing", "source", "verification_status",
@@ -52,17 +72,25 @@ def main(argv=None):
         command.set_defaults(action=name)
         command.add_argument("--plan-id", required=True, help="Confirm the exact change previewed with this ID.")
         _change_args(command)
+    reconcile = commands.add_parser("reconcile")
+    reconcile.set_defaults(action="reconcile")
+    confirmation = reconcile.add_mutually_exclusive_group(required=True)
+    confirmation.add_argument("--preview", action="store_true", help="Preview the reconciliation without writing.")
+    confirmation.add_argument("--plan-id", help="Confirm the exact reconciliation previewed with this ID.")
+    _reconciliation_args(reconcile)
     args = parser.parse_args(argv)
     try:
         register = FlowRegister(
             RegisterPaths(args.snapshots, args.calendar, args.ledger, args.output),
             OperatorFlowPolicy(args.effective_from_run_id, args.effective_from_kst),
         )
-        result = {
-            "list": register.list,
-            "retry": register.retry,
-            "preview": lambda: register.preview(_change(args)),
-        }.get(args.command, lambda: register.apply(_change(args), args.plan_id))()
+        if args.command == "preview" or (args.command == "reconcile" and args.preview):
+            result = register.preview(_change(args))
+        else:
+            result = {
+                "list": register.list,
+                "retry": register.retry,
+            }.get(args.command, lambda: register.apply(_change(args), args.plan_id))()
         print(json.dumps(result, ensure_ascii=False))
         status = result.get("report", result).get("generation_status")
         return 3 if status == "failed" else 0

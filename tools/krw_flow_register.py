@@ -15,8 +15,8 @@ from uuid import uuid4
 from krw_report_runner import newer_report_exists
 from tools.broker_equity import parse_broker_equity
 from tools.krw_flow_evidence import (
-    IDENTIFIER, FlowChange, apply_event_bindings, change_rows, event_bindings, pair,
-    read_rows, selected_runs, selection_changed, write_rows,
+    IDENTIFIER, FlowChange, FlowReconciliation, apply_event_bindings, change_rows, event_bindings, pair,
+    read_rows, reconcile_rows, selected_runs, selection_changed, write_rows,
 )
 from tools.krw_flow_journal import FlowJournal, digest, encode_json, journal_path
 from tools.krw_twr import OperatorFlowPolicy, load_external_flow_ledger, load_observation_calendar
@@ -189,9 +189,9 @@ class FlowRegister:
                 raise ValueError("Use the paths and operator policy bound to this register.")
             yield RegisterInputs(snapshots or b"", calendar or b"", ledger, entries), journal, previous
 
-    def _proposal(self, inputs, change, selected, bindings):
-        if change.action not in {"initialize", "add", "edit", "delete"} or not IDENTIFIER.fullmatch(change.request_id):
-            raise ValueError("Supply a supported action and a stable request ID.")
+    def _proposal(self, inputs, change, selected, calendar, bindings):
+        if not isinstance(change.request_id, str) or not IDENTIFIER.fullmatch(change.request_id):
+            raise ValueError("Supply a stable request ID.")
         reason = change.correction_reason
         if reason is not None and (not isinstance(reason, str) or not reason.strip() or len(reason) > 1024):
             raise ValueError("Supply a nonblank correction reason of up to 1024 characters.")
@@ -201,15 +201,19 @@ class FlowRegister:
         if change.action == "initialize":
             if inputs.ledger is not None or any((change.record_id, change.event, change.boundary_order, reason)):
                 raise ValueError("Initialize requires a missing ledger and no event fields.")
-        else:
-            if inputs.ledger is None:
-                raise ValueError("Initialize the register before recording events.")
+        elif inputs.ledger is None:
+            raise ValueError("Initialize the register before changing its evidence.")
+        elif isinstance(change, FlowReconciliation):
+            reconcile_rows(rows, change, selected, calendar, bindings)
+        elif change.action in {"add", "edit", "delete"}:
             used_ids = {entry["change"]["record_id"] for entry in inputs.entries}
             owned = {entry["change"]["record_id"] for entry in inputs.entries
                      if entry["change"]["action"] == "add"}
             existing = rows.get(change.record_id)
             rebound = existing is not None and selection_changed(existing, pair(existing), selected, bindings)
             change_rows(rows, change, owned, used_ids, rebound=rebound)
+        else:
+            raise ValueError("Unsupported register action.")
         proposed = write_rows(rows)
         if _load_ledger(proposed).warnings:
             raise ValueError("Proposed ledger has invalid, duplicate or overlapping evidence.")
@@ -218,9 +222,9 @@ class FlowRegister:
     def _plan(self, inputs, change):
         selected = selected_runs(parse_broker_equity(inputs.snapshots))
         bindings = event_bindings(inputs.entries)
-        proposed, rows = self._proposal(inputs, change, selected, bindings)
-        bindings.pop(change.record_id, None)
         calendar = validated_copy(inputs.calendar, load_observation_calendar)
+        proposed, rows = self._proposal(inputs, change, selected, calendar, bindings)
+        bindings.pop(change.record_id, None)
         statuses = _event_status(rows, selected, calendar, bindings)
         chosen_runs = selected.get(pair(rows[change.record_id])) if change.record_id in rows else None
         token = digest(encode_json([
@@ -228,13 +232,17 @@ class FlowRegister:
         ]))
         original = read_rows(inputs.ledger)
         affected = sorted(key for key in original.keys() | rows.keys() if original.get(key) != rows.get(key))
-        return proposed, {
+        plan = {
             "plan_id": token, "revision": inputs.revision, "affected_records": affected,
             "interval_status": {key: statuses[key] for key in affected if key in statuses},
             "selected_runs": chosen_runs,
         }
+        if isinstance(change, FlowReconciliation):
+            plan["reviewed_event_ids"] = list(change.event_ids)
+        return proposed, plan
 
-    def preview(self, change: FlowChange):
+    def preview(self, change: FlowChange | FlowReconciliation):
+        """Validate a proposed mutation or reconciliation and return its confirmation plan."""
         with self._locked_inputs() as (inputs, _, __):
             return self._plan(inputs, change)[1]
 
@@ -244,12 +252,13 @@ class FlowRegister:
             if inputs.ledger is not None and report_inputs.ledger.warnings:
                 raise ValueError("Current ledger is invalid.")
             rows = read_rows(inputs.ledger)
-            statuses = _event_status(rows, selected_runs(report_inputs.observations), report_inputs.calendar,
-                                     event_bindings(inputs.entries))
+            selected = selected_runs(report_inputs.observations)
+            statuses = _event_status(rows, selected, report_inputs.calendar, event_bindings(inputs.entries))
             return {
                 "initialized": inputs.ledger is not None, "revision": inputs.revision,
                 "report": self._status(inputs),
-                "records": [{**row, "interval_status": statuses[key]} for key, row in rows.items()],
+                "records": [{**row, "interval_status": statuses[key], "selected_runs": selected.get(pair(row))}
+                            for key, row in rows.items()],
             }
 
     def _status(self, inputs):
@@ -273,7 +282,7 @@ class FlowRegister:
         with writer_lock(self.paths.output / "scheduled-report", "Scheduled report", timeout=LOCK_TIMEOUT):
             yield
 
-    def apply(self, change: FlowChange, plan_id: str):
+    def apply(self, change: FlowChange | FlowReconciliation, plan_id: str):
         """Commit a confirmed preview and regenerate while owning publication."""
         with self._report_lock():
             with self._locked_inputs() as (inputs, journal, previous):

@@ -51,8 +51,37 @@ Review the preview, then run `krw_flow add --request-id add-1 --plan-id PLAN_ID 
 - Use one stable request ID per intended change and one stable record ID per cash event. Replaying an already committed request with identical evidence returns the current revision. A distinct request cannot reuse a deleted record ID. A plan is the operator's confirmation of exactly the proposed changes.
 - Deposits and domestic-to-overseas cash transfers require a positive KRW amount. Withdrawals and overseas-to-domestic cash transfers require a negative amount. Internal trades, currency conversion, dividends, taxes and fees stay outside this register. In-kind transfers need a separate reviewed valuation method.
 - Enter the effective timestamp with an explicit UTC offset or, when timing is unknown, the actual KST date. Enter declared endpoints as exact snapshot instants. For boundary-valued events, the observed time must match the boundary and the operator must independently confirm order with `after_opening` or `before_closing`. If the evidence only gives timestamp equality, enter `unknown`. Intraday and unknown timing stay unavailable for exact TWR. When endpoints are absent, superseded or outside reviewed calendar coverage, the event remains visible as awaiting an interval. An overlapping declaration blocks assumption-based calculations until reviewed.
-- A row marked `verified` represents operator-reviewed evidence for that event. An interval with such events and no independent completeness attestation can calculate only under the operator-managed completeness assumption. A `pending` event blocks that interval. Changing prior reviewed evidence or rebinding a superseded event requires `--correction-reason` and a confirmed plan. Corrections invalidate old completeness. Deleting or moving a pending event retains an incompleteness marker for the original interval. The CRUD commands cannot reinstate a verified attestation. Reconciliation requires independent review of the entire interval.
+- A row marked `verified` represents operator-reviewed evidence for that event. An interval with such events and no independent completeness attestation can calculate only under the operator-managed completeness assumption. A `pending` event blocks that interval. Changing prior reviewed evidence or rebinding a superseded event requires `--correction-reason` and a confirmed plan. Corrections invalidate old completeness. Deleting or moving a pending event retains an incompleteness marker for the original interval. Use the separate reconciliation command after reviewing the entire interval against private evidence.
 - Offline regeneration records unavailable benchmark and excess returns because it has no offline benchmark/FX input. It uses the existing strict calendar, observation selection and boundary TWR. It neither executes the strategy nor sends notifications.
+
+## Resolve an incomplete interval
+
+1. Run `krw_flow list` after the confirmed correction. Find the `incomplete` attestation and record its ID and exact interval timestamps. The row's `selected_runs` gives the current opening and closing run IDs, in that order. Confirm both IDs and timestamps against the reviewed observations. If the pair is absent or the calendar is invalid, resolve the observation or calendar discrepancy before proceeding.
+2. Review every external cash event in that interval against the private original evidence. Correct any pending or superseded event with a confirmed `edit` or `delete`. For a re-reviewed event with a superseded run, use the corrected evidence reference and a correction reason. Keep all signed events in the list for a nonzero-flow review, even when the amounts offset. Use `--zero` only after confirming the interval contains no external events.
+3. Preview the reconciliation using a fresh request ID, an opaque reference to the complete review, a correction reason and explicit review confirmation. The example uses one event. Repeat `--event-id` for every event in the interval, or replace the event arguments with `--zero` after a verified zero-flow review.
+
+```bash
+krw_review=(
+  --request-id reconcile-1
+  --record-id OPERATOR_INCOMPLETE_ATTESTATION_ID
+  --opening-run-id OPENING_RUN_ID --closing-run-id CLOSING_RUN_ID
+  --review-ref private-statement-review-1
+  --correction-reason 'Rechecked the complete interval after correcting the deposit'
+  --reviewed --event-id deposit-1
+)
+krw_plan=$(krw_flow reconcile --preview "${krw_review[@]}")
+printf '%s\n' "$krw_plan"
+```
+
+4. Review the preview's `selected_runs`, `reviewed_event_ids`, and `affected_records`. Apply with the identical arguments and its plan ID.
+
+```bash
+krw_flow reconcile "${krw_review[@]}" \
+  --plan-id "$(python -c 'import json,sys; print(json.load(sys.stdin)["plan_id"])' <<< "$krw_plan")"
+krw_flow list
+```
+
+A successful reconciliation replaces the incomplete attestation under its original ID and leaves the cash event rows intact. The private journal retains the exact before and after CSV, reviewed event IDs, snapshot identities, evidence reference and correction reason. Verified completeness can still produce N/A TWR if timing is intraday or unknown. If a plan becomes stale, review the current evidence and preview again. If the write or report is interrupted, run `krw_flow retry` with the same paths and policy. If recovery finds the write committed, rerunning the identical request returns the current revision without another change. If recovery finds the write uncommitted, preview and confirm the reconciliation again.
 
 ## Publication and recovery
 
