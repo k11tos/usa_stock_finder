@@ -6,6 +6,7 @@ import shutil
 import stat
 from pathlib import Path
 
+from tools.krw_dashboard import publication_pending
 from tools.performance_report import REPORT_CHARTS, REPORT_FILES
 from tools.reviewed_csv import sync_directory
 
@@ -35,15 +36,11 @@ def _install_directory(staged: Path, target: Path) -> None:
         raise OSError(error, os.strerror(error))
 
 
-def _replace_root(staged: Path, output: Path, observation_date: str, *, durable=False) -> None:
+def _replace_root(staged: Path, output: Path, identity: dict, *, durable=False) -> None:
     # The output root can itself be a bind mount. Withdraw its compatibility
     # index/summary during the per-file update so they cannot claim success.
     pending = staged.parent / "pending.html"
-    pending.write_text(
-        '<!doctype html><meta charset="utf-8"><title>KRW report publication</title>'
-        f'<p>KRW report for {observation_date} KST is being published. Performance: N/A.</p>',
-        encoding="utf-8",
-    )
+    pending.write_text(publication_pending(identity), encoding="utf-8")
     if durable:
         with pending.open("rb") as handle:
             os.fsync(handle.fileno())
@@ -93,7 +90,7 @@ def publish_report(staged: Path, output: Path, *, identity: dict, latest: bool, 
         _install_directory(history_stage, history_dir / identity["report_id"])
         if durable:
             sync_directory(history_dir)
-    _replace_root(staged, output, identity["observation_date"] or "unavailable", durable=durable)
+    _replace_root(staged, output, identity, durable=durable)
     if latest:
         _install_directory(latest_stage, output / "latest")
     if durable:

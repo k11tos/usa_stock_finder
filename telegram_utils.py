@@ -40,10 +40,14 @@ def build_performance_summary_message(summary: dict, report_url: str | None) -> 
             f"브로커 자산 진단 (KRW, {summary.get('start_date') or 'N/A'} ~ {summary.get('end_date') or 'N/A'})",
             "투자 수익률: N/A (외부 현금흐름 완전성 미확인)",
         ]
-        if summary.get("returns_validated") is True:
+        if summary.get("generation_status") in {"pending", "failed"}:
+            lines[1] = "투자 수익률 (TWR): N/A (보고서 재생성 상태 확인 필요)"
+        elif summary.get("returns_validated") is True:
             lines[1] = f"투자 수익률 (TWR): {_format_pct(summary.get('cumulative_return_pct'))}"
-        elif summary.get("returns_computable") is True:
-            lines[1] = "투자 수익률 (TWR): N/A (운영자 가정으로 계산, 독립 검증 미완료)"
+        elif (summary.get("returns_computable") is True
+              and summary.get("report_status") == "computed_under_assumptions"):
+            lines[1] = (f"투자 수익률 (TWR): {_format_pct(summary.get('cumulative_return_pct'))}"
+                        " (운영자 입출금 가정 적용 · 독립 검증 미완료)")
         elif summary.get("external_cash_flow_completeness", "unknown") != "unknown":
             lines[1] = "투자 수익률 (TWR): N/A (평가 구간 또는 현금흐름 시점 검증 불충분)"
         if report_url:

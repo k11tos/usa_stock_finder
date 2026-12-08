@@ -125,7 +125,7 @@ def test_unusable_observation_replaces_prior_artifacts_with_diagnostic(trial, st
     assert result.publication == "published"
     assert published(output)["cumulative_return_pct"] is None
     html = (output / "latest/index.html").read_text(encoding="utf-8")
-    assert DAY in html and "Performance: N/A" in html and "private-invalid-content" not in html
+    assert DAY in html and "기간 수익률 (TWR) <strong>N/A</strong>" in html and "private-invalid-content" not in html
     assert not (output / "latest/charts/cumulative_return.png").exists()
 
 
@@ -304,3 +304,34 @@ def test_scheduled_report_exposes_structured_evidence_issues(trial, defect):
     assert result.publication == "published"
     assert published(output)["cumulative_return_pct"] is None
     assert "evidence_issues" not in published(output)
+
+
+@pytest.mark.parametrize("register_state", ["initialized", "missing", "corrupt", "partial_config", "wrong_anchor"])
+def test_scheduled_operator_policy_requires_exact_cutover_and_initialized_register(trial, monkeypatch, register_state):
+    _, ledger, _, _, output = trial
+    write_csv(ledger, FLOW_HEADERS, [])
+    if register_state == "missing":
+        ledger.unlink()
+    elif register_state == "corrupt":
+        ledger.write_text("bad header\n")
+    monkeypatch.setenv("PERFORMANCE_REPORT_KRW_FLOW_POLICY", "operator_managed_v1")
+    monkeypatch.setenv("KRW_FLOW_CUTOVER_RUN", "20260101_160000")
+    if register_state != "partial_config":
+        monkeypatch.setenv("KRW_FLOW_CUTOVER_KST", CLOSE if register_state == "wrong_anchor" else OPEN)
+    result = report(output, diagnostics=True)
+    summary = published(output)
+    assert summary["returns_validated"] is False
+    assert summary["scheduled_report"] == result.identity
+    if register_state == "initialized":
+        assert result.validation == "computed_under_assumptions"
+        assert summary["returns_computable"] is True
+        assert summary["interval_return_counts"]["assumed_zero"] == 1
+        assert summary["cumulative_return_pct"] == 5
+        assert result.evidence_issues == []
+    else:
+        assert result.validation == "diagnostic"
+        assert summary["cumulative_return_pct"] is None
+        if register_state == "partial_config":
+            assert result.generation == "failed"
+        else:
+            assert result.evidence_issues == [("flow_missing", "2026-01-01", "2026-01-02")]

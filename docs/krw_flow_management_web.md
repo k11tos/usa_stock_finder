@@ -2,7 +2,7 @@
 
 The Korean management screen uses the [operator flow register](krw_operator_flow_register.md) for preview, confirmation, audit, recovery and offline report regeneration. Register proofs reference the operator's private evidence. Use the same stable transaction ID for each event.
 
-On the management page, choose the exact opening and closing observations, enter the actual KST time or date and review the signed KRW amount. Boundary timing requires independent confirmation of the order of valuation and cash movement. Record uncertain order as 미확인. A confirmed save can leave the report pending or failed. Refresh the list to see the current state, or choose 보고서 재생성 to recover an interrupted change and regenerate. A successfully generated report can still contain unavailable interval returns, benchmarks or excess returns. A scheduled strict report can supersede the operator report and cause the management screen to offer regeneration.
+On the management page, choose the exact opening and closing observations, enter the actual KST time or date and review the signed KRW amount. Boundary timing requires independent confirmation of the order of valuation and cash movement. Record uncertain order as 미확인. A confirmed save can leave the report pending or failed. Refresh the list to see the current state, or choose 보고서 재생성 to recover an interrupted change and regenerate. A successfully generated report can still contain unavailable interval returns, benchmarks or excess returns. A scheduled report can supersede the operator report and cause the management screen to offer regeneration.
 
 ## Reconcile an interval
 

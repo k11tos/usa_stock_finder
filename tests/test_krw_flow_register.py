@@ -230,7 +230,10 @@ def test_failure_withdraws_old_report_and_retry_is_report_only(register, monkeyp
         failed = register.apply(change, plan["plan_id"])
     assert failed["report"]["generation_status"] == "failed"
     assert summary(register)["generation_status"] == "failed"
-    assert "Performance: N/A" in (register.paths.output / "latest/index.html").read_text()
+    html = (register.paths.output / "latest/index.html").read_text()
+    assert "오류 · 재생성 실패" in html and "기간 수익률 (TWR) <strong>N/A</strong>" in html
+    assert failed["report"]["report_id"] in html
+    assert "최근 총자산" not in html
     assert not (register.paths.output / "latest/twr_curve.csv").exists()
     ledger = register.paths.ledger.read_bytes()
     assert register.retry()["generation_status"] == "published"

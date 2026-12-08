@@ -19,10 +19,29 @@ with `PERFORMANCE_KRW_SNAPSHOT_ENABLED=true`. The opt-in no-trade digest
 always arrives without embedded performance metrics. An optional
 metrics-only follow-up requires `PERFORMANCE_REPORT_TELEGRAM_ENABLED=true`,
 `PERFORMANCE_REPORT_PUBLISH_LATEST=true`, a configured
-`PERFORMANCE_REPORT_URL`, and a validated latest bundle for the newly
-collected observation. A report retry can validate an already persisted
+`PERFORMANCE_REPORT_URL`, and a matching latest bundle with full-period TWR
+for the newly collected observation. The follow-up labels numeric results
+that use the operator assumption. A report retry can report an already persisted
 observation without repeating the metrics message. The normal daily notification
 still runs once per daily execution.
+
+## Operator-managed flow policy
+
+Scheduled reporting defaults to `PERFORMANCE_REPORT_KRW_FLOW_POLICY=strict`.
+For a synthetic preview or separately approved cutover, set that variable to
+`operator_managed_v1` and set `KRW_FLOW_CUTOVER_RUN` and `KRW_FLOW_CUTOVER_KST`
+to the same selected run ID and exact KST fetch timestamp configured for
+[private flow management](krw_flow_management_web.md). Keep this policy off in
+production until the separately approved rollout. An invalid configuration
+produces a generation diagnostic. An absent or superseded anchor cannot
+extend assumption coverage. The dashboard links to the management UI when
+`KRW_FLOW_ORIGIN` contains its private HTTPS origin.
+
+A fresh scheduled report can use operator-managed TWR for excess returns when
+every observation aligns with eligible historical FX and dividend-adjusted
+prices. The dashboard labels the excess returns with the portfolio assumption.
+Offline flow revisions preserve N/A comparisons until a scheduled build with
+valid comparison inputs is published.
 
 ## Report-only preview in the Python 3.12 image
 
@@ -66,10 +85,10 @@ exact persisted timestamp when an observation qualifies.
 | --- | --- |
 | `generation` | `generated`, `failed`, or `skipped`. A failed build can still publish a dated diagnostic. |
 | `freshness` | `current_new` or `current_persisted` identifies the verified observation. Other values include `missing`, `rejected`, `ambiguous`, `superseded`, `stale`, `collector_disabled`, `inputs_changed`, and `unchecked`. |
-| `validation` | `validated`, `diagnostic`, or `unavailable`. Missing calendar or flow evidence yields N/A for full-period TWR. Unavailable benchmarks retain N/A alongside a validated portfolio TWR when applicable. |
+| `validation` | `validated`, `computed_under_assumptions`, `diagnostic`, or `unavailable`. Missing calendar or flow evidence yields N/A for full-period TWR. Unavailable benchmarks retain N/A alongside a validated portfolio TWR when applicable. |
 | `publication` | `published` means all requested destinations completed. `failed` means at least one step failed. `superseded` preserves a newer scheduled publication. `skipped` covers disabled or invalid invocations. `latest_published` confirms completion at the existing latest URL. |
 
-The CLI exits 0 for validated and published, 1 for diagnostics or failure,
+The CLI exits 0 for a computable published report, 1 for diagnostics or failure,
 and 2 for invalid arguments or mismatched run metadata. When publication
 fails, check the reported ID against the bundle before using it. History
 archives each published generation and retains its run/date identity.
@@ -104,7 +123,7 @@ follow-up before enabling the flag.
 only to the scheduled post-collection KRW route and requires the Stage D
 post-collection, report generation and snapshot collection flags. It works
 independently of `PERFORMANCE_REPORT_TELEGRAM_ENABLED`, which controls the
-optional validated metrics message. Keep the new flag off until Stage F.
+optional metrics message. Keep the new flag off until Stage F.
 The report-only command has no Telegram or diagnostic state path, even if
 the feature flags are set.
 
@@ -148,12 +167,15 @@ stays in place across these replacements.
 The first observation of each reason is eligible for delivery. Contiguous
 intervals with the same evidence issue extend the stored span without
 another alert. A disjoint span or different reason can produce a new
-alert. Disabled and superseded runs leave state alone. Recovery requires
-a current, fully validated portfolio result with verified publication.
-Recovery of a publication issue also requires verifying the destinations
-that were requested when it occurred. Benchmark recovery requires available
-configured comparisons.
-A stale, failed, or unverified report cannot produce a recovery message.
+alert. Disabled and superseded runs leave state alone. With the operator policy,
+a usable assumed-zero interval produces no missing-flow alert. When a current
+published report covers a stored missing-flow episode with computable intervals
+and uses an assumption within that span, it silently retires the episode.
+A verified-only recovery still requires a current, fully verified portfolio
+result. A current report computed under assumptions can confirm operational
+recovery, such as a successful report or restored benchmark inputs. Publication
+recovery requires matching the original destinations, and benchmark recovery
+requires available configured comparisons.
 No periodic reminders are sent.
 
 The diagnostic sidecar serializes observations and delivery attempts.

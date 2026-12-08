@@ -205,12 +205,9 @@ def test_offline_report_marks_assumptions_and_keeps_verified_consumer_guards(inp
     assert summary["excess_return_vs_IWM"] is summary["cumulative_return_IWM_pct"] is None
     benchmark_fetch.assert_not_called()
     html = (args.output / "index.html").read_text(encoding="utf-8")
-    assert "1 assumed zero" in html and "Operator assumptions apply" in html
-    assert "운영자 가정" in build_performance_summary_message(summary, None)
-    assert "+10.00%" not in build_performance_summary_message(summary, None)
-    args.scheduled_report = {"report_id": "synthetic"}
-    with pytest.raises(ValueError, match="Scheduled KRW reports require strict"):
-        performance_report.build_report(args)
+    assert "미등록 0원 가정 1구간" in html and "정상(입출금 미등록 0원 가정)" in html
+    assert "운영자 입출금 가정 적용" in build_performance_summary_message(summary, None)
+    assert "+10.00%" in build_performance_summary_message(summary, None)
 
 
 def test_ambiguous_snapshot_tie_fails_closed_in_operator_report(inputs, tmp_path):

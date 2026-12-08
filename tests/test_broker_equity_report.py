@@ -533,7 +533,7 @@ def test_krw_report_source_isolation_publication_and_raw_chart(broker_path, tmp_
     performance_report.build_report(args)
     for loader in [legacy_loader, cash_loader, benchmark_loader]:
         loader.assert_not_called()
-    assert plot.call_args_list[0].args[0]["Broker total assets"].tolist() == [1000000, 3000000]
+    assert plot.call_args_list[0].args[0]["Broker total assets"].tolist() == [100, 300]
     assert "KRW" in plot.call_args_list[0].args[3]
     output = Path(args.output)
     for bundle in [output, output / "latest", output / "history/diagnostic-run"]:
@@ -553,8 +553,8 @@ def test_krw_report_source_isolation_publication_and_raw_chart(broker_path, tmp_
         for name in [*performance_report.RETURN_CHARTS, performance_report.RAW_KRW_CHART]:
             assert (bundle / "charts" / name).stat().st_size > 0
         html = (bundle / "index.html").read_text()
-        assert "not investment returns" in html and "charts/raw_equity_krw.png" in html
-        assert "Investment returns: N/A" in html
+        assert "직전 실제 관측 대비 자산 증감" in html and "charts/raw_equity_krw.png" in html
+        assert "기간 수익률 (TWR)</dt><dd>N/A" in html
         assert "raw equity discontinuity" in (bundle / "performance_report.md").read_text()
     assert broker_path.read_bytes() == original
     message = build_performance_summary_message(summary, "https://example.test/latest/")

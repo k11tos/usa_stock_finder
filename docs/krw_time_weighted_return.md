@@ -69,28 +69,33 @@ opted-in report.
   `flow_status` describes flow evidence. `return_provenance` describes the
   calculation after applying calendar, snapshot, timing and equity checks.
   The opening observation is `baseline` and excluded from counts.
-- `tools/performance_report.py` labels a computable, assumption-based report
-  `computed_under_assumptions` and marks assumption coverage in the existing
-  HTML, Markdown and TWR chart outputs. `build_report` still returns whether
-  the KRW period is verified. `tools/krw_benchmarks.py` remains gated by
-  `returns_validated`, so benchmark and excess metrics are unavailable for
-  assumption-based reports in this stage.
-- `krw_report_runner.py` and `performance_report_runner.py` continue through
-  strict inputs. The scheduled identity path requires strict verification.
-  The scheduled publisher and `krw_report_diagnostics.py` keep their existing
-  verified-report checks. The standalone calculation emits no `flow_missing`
-  evidence issue for a valid assumed-zero interval. The existing scheduled
-  diagnostic routing and recovery still require verified results.
-- The optional post-collection notification in `main.py` requires a
-  validated, freshly published report. `telegram_utils.py` withholds numeric
-  assumption-based returns when formatting a KRW summary. The legacy USD
-  report and its consumers continue through their existing entry points.
+- `report_returns_available` exposes full-period calculation availability in both
+  modes. `current_drawdown_pct` uses the full period. `continuous_prefix` gives
+  the dates, TWR, drawdowns and assumption count for the chain from the opening
+  observation to the last uninterrupted valid interval. It is null when the
+  opening is missing or when there is no computable first interval.
+- `tools/performance_report.py` labels assumption-based results
+  `computed_under_assumptions`. Its Boolean return and `returns_validated` still
+  require a verified full period. Scheduled comparisons may use computable
+  TWR with aligned adjusted prices and historical FX. When available, their
+  excess returns carry `benchmark_excess_evidence: operator_assumed`. The
+  offline flow-register regeneration has no benchmark data.
+- `computable_flow_ranges` records contiguous KST date ranges grouped by
+  evidence in opted-in summaries. It lets scheduled diagnostics retire a
+  fully covered missing-flow episode when assumptions replace missing
+  evidence. A retired episode generates no verified recovery message.
+- The Korean dashboard uses the same summary as the machine-readable bundle.
+  It shows the selected KST timestamp, raw equity and the change since the
+  previous selected observation, and keeps that change apart from TWR.
+  Publication failures and pending regeneration show N/A and expose the report
+  ID. The existing raw discontinuity warning stays in report details. It does
+  not infer flow amounts, affect TWR eligibility, or generate a new alert.
 
 ### Rollout
 
-Step 1 adds an explicit report-input option for offline fixtures and future
-integration. Scheduled, CLI and environment entry points continue to select
-strict verification. Before a separately approved rollout, identify the exact
+By default, scheduled and direct reports use strict verification.
+The [scheduled reporting guide](krw_post_collection_reporting.md) documents the
+opt-in cutover and Telegram delivery rules. Before a separately approved rollout, identify the exact
 selected closing observation at the end of the verified history from private
 input, including its run ID and timezone-aware fetch instant. Compare the
 strict verified prefix with the opt-in preview, confirm register and calendar
