@@ -5,7 +5,10 @@ import io
 import re
 from dataclasses import dataclass
 
-from tools.krw_twr import ATTESTATIONS, FLOW_HEADERS, INBOUND, OUTBOUND, _parse_row, _timestamp
+if __package__:
+    from .krw_twr import ATTESTATIONS, FLOW_HEADERS, INBOUND, OUTBOUND, _parse_row, _timestamp
+else:  # Support the existing direct performance-report entry point.
+    from krw_twr import ATTESTATIONS, FLOW_HEADERS, INBOUND, OUTBOUND, _parse_row, _timestamp
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 BOUNDARY_ORDER = {"start": "after_opening", "end": "before_closing"}
@@ -121,3 +124,45 @@ def change_rows(rows, change, owned, used_ids, *, rebound=False):
         coverage.add(pair(existing))
     for interval in sorted(coverage):
         _preserve_coverage(rows, interval, change.request_id)
+
+
+def selected_runs(observations):
+    """Map exact consecutive selected instants to both run identities."""
+    if observations.rejected_records or observations.ambiguous_selection:
+        return {}
+    selected = [(_timestamp(stamp), run) for stamp, run in
+                observations.daily[["fetched_at_kst", "run_id"]].itertuples(index=False, name=None)]
+    return {(start, end): [opening, closing] for (start, opening), (end, closing) in zip(selected, selected[1:])}
+
+
+def event_bindings(entries):
+    """Return the latest recorded selection for each managed event."""
+    return {entry["change"]["record_id"]: entry["plan"]["selected_runs"]
+            for entry in entries if entry["change"]["record_id"] is not None}
+
+
+def selection_changed(row, interval, ids, bindings):
+    """Check the registered opening and closing run identities."""
+    previous = bindings.get(row["record_id"])
+    return previous is not None and previous != ids.get(interval)
+
+
+def apply_event_bindings(observations, ledger, bindings):
+    """Mark superseded evidence pending in report inputs without rewriting the ledger."""
+    if not bindings or observations.daily.empty:
+        return
+    selected = selected_runs(observations)
+    timestamps = observations.daily["fetched_at_kst"]
+    first, last = _timestamp(timestamps.iloc[0]), _timestamp(timestamps.iloc[-1])
+    changed = False
+    for interval, rows in ledger.intervals.items():
+        if interval[0] >= last or interval[1] <= first:
+            continue
+        for row in rows:
+            if selection_changed(row, interval, selected, bindings):
+                row["verification_status"] = "pending"
+                changed = True
+    if changed:
+        observations.warnings.append(
+            "A registered flow references a superseded selected observation. Review the event boundaries."
+        )

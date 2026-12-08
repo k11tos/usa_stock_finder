@@ -385,3 +385,32 @@ def test_retry_with_missing_calendar_does_not_assume_zero(register):
     result = summary(register)
     assert result["cumulative_return_pct"] is None
     assert any("calendar" in reason for reason in result["twr_unavailable_reasons"])
+
+
+def test_scheduled_report_rejects_reviewed_flow_bound_to_superseded_run(register, monkeypatch):
+    seed(register, [])
+    apply(register, event())
+    seed(register, [flow(50, record_id="transfer-1"), attestation()])
+    monkeypatch.setattr(runner, "datetime", FixedTime)
+    output = register.paths.output.with_name("scheduled")
+
+    prior = runner.run_krw_report(RUN, DAY, output=output, benchmarks=[], latest=True, diagnostics=True)
+    assert prior.publication == "published"
+    assert prior.summary["returns_validated"]
+    assert prior.summary["cumulative_return_pct"] == 10
+
+    replacement = "20260102_155900"
+    write_csv(register.paths.snapshots, HEADERS, [
+        snapshot(1, 100, run_id="20260101_160000"), snapshot(2, 160, run_id=replacement),
+    ])
+    original = register.paths.ledger.read_bytes()
+    updated = runner.run_krw_report(replacement, DAY, output=output, benchmarks=[], latest=True, diagnostics=True)
+    assert updated.publication == "published"
+    assert updated.validation == "diagnostic"
+    assert updated.identity["freshness"] == "current_persisted"
+    latest = json.loads((output / "latest/performance_summary.json").read_bytes())
+    assert latest["returns_validated"] is False
+    assert latest["cumulative_return_pct"] is None
+    assert ("flow_pending", "2026-01-01", DAY) in updated.evidence_issues
+    assert any("superseded selected observation" in warning for warning in latest["data_quality_warnings"])
+    assert register.paths.ledger.read_bytes() == original

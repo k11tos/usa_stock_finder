@@ -21,7 +21,8 @@ import matplotlib.pyplot as plt  # pylint: disable=wrong-import-position,ungroup
 
 if __package__:
     from .broker_equity import BrokerEquityData, locked_broker_equity
-    from .krw_flow_journal import require_settled
+    from .krw_flow_evidence import apply_event_bindings, event_bindings
+    from .krw_flow_journal import FlowJournal, require_settled
     from .reviewed_csv import LOCK_TIMEOUT, writer_lock
     from .krw_benchmarks import compare_benchmarks
     from .krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
@@ -29,7 +30,8 @@ if __package__:
                           interval_volatility, load_external_flow_ledger, load_observation_calendar)
 else:  # Support the existing `python tools/performance_report.py` entry point.
     from broker_equity import BrokerEquityData, locked_broker_equity
-    from krw_flow_journal import require_settled
+    from krw_flow_evidence import apply_event_bindings, event_bindings
+    from krw_flow_journal import FlowJournal, require_settled
     from reviewed_csv import LOCK_TIMEOUT, writer_lock
     from krw_benchmarks import compare_benchmarks
     from krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
@@ -661,7 +663,9 @@ def _load_krw_report_inputs(args: argparse.Namespace) -> KrwReportInputs:
             if path.parent.exists():
                 locks.enter_context(writer_lock(path, label, timeout=LOCK_TIMEOUT))
         require_settled(ledger)
-        return KrwReportInputs(observations, load_external_flow_ledger(ledger), load_observation_calendar(calendar))
+        reviewed_ledger = load_external_flow_ledger(ledger)
+        apply_event_bindings(observations, reviewed_ledger, event_bindings(FlowJournal(ledger).entries()))
+        return KrwReportInputs(observations, reviewed_ledger, load_observation_calendar(calendar))
 
 
 def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool:

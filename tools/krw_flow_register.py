@@ -14,9 +14,12 @@ from uuid import uuid4
 
 from krw_report_runner import newer_report_exists
 from tools.broker_equity import parse_broker_equity
-from tools.krw_flow_evidence import IDENTIFIER, FlowChange, change_rows, pair, read_rows, write_rows
+from tools.krw_flow_evidence import (
+    IDENTIFIER, FlowChange, apply_event_bindings, change_rows, event_bindings, pair,
+    read_rows, selected_runs, selection_changed, write_rows,
+)
 from tools.krw_flow_journal import FlowJournal, digest, encode_json, journal_path
-from tools.krw_twr import OperatorFlowPolicy, _timestamp, load_external_flow_ledger, load_observation_calendar
+from tools.krw_twr import OperatorFlowPolicy, load_external_flow_ledger, load_observation_calendar
 from tools.performance_report import DEFAULT_BENCHMARKS, KrwReportInputs, build_report
 from tools.report_publication import publish_report
 from tools.reviewed_csv import LOCK_TIMEOUT, read_locked, validated_copy, writer_lock
@@ -68,37 +71,10 @@ def _load_ledger(raw):
     return validated_copy(raw or b"", load_external_flow_ledger, allow_empty=True)
 
 
-def _selected_runs(observations):
-    """Map exact consecutive selected instants to both run identities."""
-    if observations.rejected_records or observations.ambiguous_selection:
-        return {}
-    selected = [(_timestamp(stamp), run) for stamp, run in
-                observations.daily[["fetched_at_kst", "run_id"]].itertuples(index=False, name=None)]
-    return {(start, end): [opening, closing] for (start, opening), (end, closing) in zip(selected, selected[1:])}
-
-
-def _event_bindings(entries):
-    return {entry["change"]["record_id"]: entry["plan"]["selected_runs"]
-            for entry in entries if entry["change"]["record_id"] is not None}
-
-
-def _changed_selection(row, interval, ids, bindings):
-    previous = bindings.get(row["record_id"])
-    return previous is not None and previous != ids.get(interval)
-
-
 def _report_inputs(inputs, policy):
     observations = parse_broker_equity(inputs.snapshots)
     ledger = _load_ledger(inputs.ledger)
-    selected = _selected_runs(observations)
-    bindings = _event_bindings(inputs.entries)
-    for interval, rows in ledger.intervals.items():
-        for row in rows:
-            if _changed_selection(row, interval, selected, bindings):
-                row["verification_status"] = "pending"
-                warning = "A registered flow references a superseded selected observation. Review the event boundaries."
-                if warning not in observations.warnings:
-                    observations.warnings.append(warning)
+    apply_event_bindings(observations, ledger, event_bindings(inputs.entries))
     return KrwReportInputs(
         observations, ledger, validated_copy(inputs.calendar, load_observation_calendar), policy,
     )
@@ -108,7 +84,7 @@ def _event_status(rows, selected, calendar, bindings):
     status = {}
     for key, row in rows.items():
         interval = pair(row)
-        if interval not in selected or _changed_selection(row, interval, selected, bindings):
+        if interval not in selected or selection_changed(row, interval, selected, bindings):
             status[key] = "awaiting_selected_interval"
         elif calendar.interval_reason(*interval):
             status[key] = "awaiting_calendar"
@@ -232,7 +208,7 @@ class FlowRegister:
             owned = {entry["change"]["record_id"] for entry in inputs.entries
                      if entry["change"]["action"] == "add"}
             existing = rows.get(change.record_id)
-            rebound = existing is not None and _changed_selection(existing, pair(existing), selected, bindings)
+            rebound = existing is not None and selection_changed(existing, pair(existing), selected, bindings)
             change_rows(rows, change, owned, used_ids, rebound=rebound)
         proposed = write_rows(rows)
         if _load_ledger(proposed).warnings:
@@ -240,13 +216,13 @@ class FlowRegister:
         return proposed, rows
 
     def _plan(self, inputs, change):
-        selected = _selected_runs(parse_broker_equity(inputs.snapshots))
-        bindings = _event_bindings(inputs.entries)
+        selected = selected_runs(parse_broker_equity(inputs.snapshots))
+        bindings = event_bindings(inputs.entries)
         proposed, rows = self._proposal(inputs, change, selected, bindings)
         bindings.pop(change.record_id, None)
         calendar = validated_copy(inputs.calendar, load_observation_calendar)
         statuses = _event_status(rows, selected, calendar, bindings)
-        selected_runs = selected.get(pair(rows[change.record_id])) if change.record_id in rows else None
+        chosen_runs = selected.get(pair(rows[change.record_id])) if change.record_id in rows else None
         token = digest(encode_json([
             _input_revision(inputs, self.paths, self.policy), asdict(change), digest(proposed),
         ]))
@@ -255,7 +231,7 @@ class FlowRegister:
         return proposed, {
             "plan_id": token, "revision": inputs.revision, "affected_records": affected,
             "interval_status": {key: statuses[key] for key in affected if key in statuses},
-            "selected_runs": selected_runs,
+            "selected_runs": chosen_runs,
         }
 
     def preview(self, change: FlowChange):
@@ -268,8 +244,8 @@ class FlowRegister:
             if inputs.ledger is not None and report_inputs.ledger.warnings:
                 raise ValueError("Current ledger is invalid.")
             rows = read_rows(inputs.ledger)
-            statuses = _event_status(rows, _selected_runs(report_inputs.observations), report_inputs.calendar,
-                                     _event_bindings(inputs.entries))
+            statuses = _event_status(rows, selected_runs(report_inputs.observations), report_inputs.calendar,
+                                     event_bindings(inputs.entries))
             return {
                 "initialized": inputs.ledger is not None, "revision": inputs.revision,
                 "report": self._status(inputs),

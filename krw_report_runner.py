@@ -17,7 +17,8 @@ import pandas as pd
 
 from performance_report_runner import _env_bool, _env_list
 from tools import broker_equity
-from tools.krw_flow_journal import FlowRecoveryRequired, require_settled
+from tools.krw_flow_evidence import apply_event_bindings, event_bindings
+from tools.krw_flow_journal import FlowJournal, FlowRecoveryRequired, require_settled
 from tools.krw_twr import DEFAULT_KRW_FLOWS, DEFAULT_OBSERVATION_CALENDAR, load_external_flow_ledger
 from tools.krw_twr import load_observation_calendar
 from tools.performance_report import REPORT_CHARTS, KrwReportInputs, build_report
@@ -75,7 +76,7 @@ def _locked_inputs():
     calendar_path = Path(DEFAULT_OBSERVATION_CALENDAR)
     ledger_path = Path(DEFAULT_KRW_FLOWS)
     if not snapshot_path.parent.exists() and not calendar_path.parent.exists() and not ledger_path.parent.exists():
-        yield None, None, None
+        yield None, None, None, {}
         return
     with ExitStack() as stack:
         snapshot, _ = stack.enter_context(read_locked(snapshot_path, "Snapshot", optional=True, timeout=LOCK_TIMEOUT))
@@ -84,7 +85,8 @@ def _locked_inputs():
         require_settled(ledger_path)
         calendar, _ = stack.enter_context(read_locked(calendar_path, "Calendar", optional=True, timeout=LOCK_TIMEOUT))
         ledger, _ = stack.enter_context(read_locked(ledger_path, "Ledger", optional=True, timeout=LOCK_TIMEOUT))
-        yield snapshot, calendar, ledger
+        bindings = event_bindings(FlowJournal(ledger_path).entries())
+        yield snapshot, calendar, ledger, bindings
 
 
 def _freshness(loaded, run_id, expected_run, now, collection):
@@ -135,7 +137,7 @@ def _write_diagnostic(staged, outcome):
 
 def _build(staged, outcome, captured, expected_run, collection, benchmarks):
     identity = outcome.identity
-    snapshot, calendar, ledger = captured
+    snapshot, calendar, ledger, bindings = captured
     now = datetime.now(broker_equity.KST)
     loaded = broker_equity.parse_broker_equity(snapshot or b"", as_of=now)
     freshness, fetched = _freshness(loaded, identity["run_id"], expected_run, now, collection)
@@ -144,9 +146,11 @@ def _build(staged, outcome, captured, expected_run, collection, benchmarks):
         _write_diagnostic(staged, outcome)
         outcome.generation = "generated"
         return
+    reviewed_ledger = validated_copy(ledger or b"", load_external_flow_ledger)
+    apply_event_bindings(loaded, reviewed_ledger, bindings)
     inputs = KrwReportInputs(
         loaded,
-        validated_copy(ledger or b"", load_external_flow_ledger),
+        reviewed_ledger,
         validated_copy(calendar or b"", load_observation_calendar),
     )
     validated = build_report(argparse.Namespace(
