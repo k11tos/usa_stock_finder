@@ -661,7 +661,7 @@ async function checkDashboard() {
             await page.emulateMedia({ media: 'print' });
             assert.equal(await page.locator('.chart-section:visible').evaluate(el => getComputedStyle(el).breakInside),
                          'avoid');
-            await page.emulateMedia({ media: 'screen' });
+            await page.emulateMedia({ media: null });
           }
           await printA4(page, base + '/' + state + '/report.pdf', 1, state === 'period-gap' ? 3 : 1);
         }
