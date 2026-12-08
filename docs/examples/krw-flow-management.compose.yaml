@@ -1,0 +1,67 @@
+# Standalone example for synthetic data or a separately approved installation.
+services:
+  krw-flow-management:
+    image: "${KRW_FLOW_IMAGE:?reviewed immutable image digest required}"
+    user: "${KRW_FLOW_UID:?service uid required}:${KRW_FLOW_GID:?service gid required}"
+    profiles: [management]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 2m
+    environment:
+      MPLCONFIGDIR: /tmp/matplotlib
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    command:
+      - -B
+      - -m
+      - tools.krw_flow_web
+      - --socket
+      - /socket/flows.sock
+      - --password-file
+      - /run/krw-flow-password
+      - --snapshots
+      - /observations/broker_equity_snapshots.csv
+      - --calendar
+      - /calendar/krw_observation_calendar.csv
+      - --ledger
+      - /ledger/krw_external_flows.csv
+      - --output
+      - /report
+      - --origin
+      - "${KRW_FLOW_ORIGIN:?private HTTPS origin required}"
+      - --report-url
+      - "${KRW_REPORT_URL:?existing private report URL required}"
+      - --effective-from-run-id
+      - "${KRW_FLOW_CUTOVER_RUN:?approved cutover run required}"
+      - --effective-from-kst
+      - "${KRW_FLOW_CUTOVER_KST:?exact approved KST fetch instant required}"
+    volumes:
+      - type: bind
+        source: "${KRW_SOCKET_DIR:?dedicated private socket directory required}"
+        target: /socket
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${KRW_PASSWORD_FILE:?private credential file required}"
+        target: /run/krw-flow-password
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${KRW_SNAPSHOT_DIR:?dedicated snapshot directory required}"
+        target: /observations
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${KRW_CALENDAR_DIR:?dedicated calendar directory required}"
+        target: /calendar
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${KRW_LEDGER_DIR:?dedicated private ledger directory required}"
+        target: /ledger
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${KRW_REPORT_DIR:?existing report publication directory required}"
+        target: /report
+        bind: {create_host_path: false}

@@ -54,7 +54,9 @@ Review the preview, then run `krw_flow add --request-id add-1 --plan-id PLAN_ID 
 - A row marked `verified` represents operator-reviewed evidence for that event. An interval with such events and no independent completeness attestation can calculate only under the operator-managed completeness assumption. A `pending` event blocks that interval. Changing prior reviewed evidence or rebinding a superseded event requires `--correction-reason` and a confirmed plan. Corrections invalidate old completeness. Deleting or moving a pending event retains an incompleteness marker for the original interval. Use the separate reconciliation command after reviewing the entire interval against private evidence.
 - Offline regeneration records unavailable benchmark and excess returns because it has no offline benchmark/FX input. It uses the existing strict calendar, observation selection and boundary TWR. It neither executes the strategy nor sends notifications.
 
-## Resolve an incomplete interval
+## Resolve an incomplete interval from the CLI
+
+The [private management page](krw_flow_management_web.md#reconcile-an-interval) supports the same audited reconciliation for routine operation. Use the CLI procedure below for local recovery or review of an isolated copy.
 
 1. Run `krw_flow list` after the confirmed correction. Find the `incomplete` attestation and record its ID and exact interval timestamps. The row's `selected_runs` gives the current opening and closing run IDs, in that order. Confirm both IDs and timestamps against the reviewed observations. If the pair is absent or the calendar is invalid, resolve the observation or calendar discrepancy before proceeding.
 2. Review every external cash event in that interval against the private original evidence. Correct any pending or superseded event with a confirmed `edit` or `delete`. For a re-reviewed event with a superseded run, use the corrected evidence reference and a correction reason. Keep all signed events in the list for a nonzero-flow review, even when the amounts offset. Use `--zero` only after confirming the interval contains no external events.

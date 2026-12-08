@@ -141,8 +141,39 @@ def change_rows(rows, change, owned, used_ids, *, rebound=False):
         _preserve_coverage(rows, interval, change.request_id)
 
 
+def needs_reconciliation(row, selected, bindings):
+    """Find incomplete attestations and previously bound attestations needing fresh review."""
+    return row["classification"] == "incomplete" or (
+        row["classification"] == "complete" and selection_changed(row, pair(row), selected, bindings)
+    )
+
+
+def reconciliation_interval(row, selected):
+    """Find the current exact pair for the same opening and closing KST dates."""
+    previous = pair(row)
+    if previous in selected:
+        return previous
+    dates = tuple(stamp.date() for stamp in previous)
+    return next((interval for interval in selected if tuple(stamp.date() for stamp in interval) == dates), previous)
+
+
+def reconciliation_overlap(rows, marker, interval):
+    """Check evidence that cannot be moved along with a changed attestation boundary."""
+    if pair(marker) == interval:
+        return False
+    for row in rows:
+        if row["record_id"] == marker["record_id"]:
+            continue
+        start, end = other = pair(row)
+        if start < interval[1] and interval[0] < end and (
+            other != interval or row["classification"] in ATTESTATIONS
+        ):
+            return True
+    return False
+
+
 def reconcile_rows(rows, change, selected, calendar, bindings):
-    """Resolve one incomplete attestation after reviewing all of its current evidence."""
+    """Resolve an incomplete or superseded attestation after explicit interval review."""
     if change.reviewed is not True or not change.correction_reason:
         raise ValueError("Reconciliation requires explicit review and a correction reason.")
     if not isinstance(change.review_ref, str) or not IDENTIFIER.fullmatch(change.review_ref):
@@ -152,9 +183,10 @@ def reconcile_rows(rows, change, selected, calendar, bindings):
             or len(event_ids) != len(set(event_ids))):
         raise ValueError("Supply an explicit complete list of unique event IDs, or an empty list for reviewed zero.")
     marker = rows.get(change.record_id) if isinstance(change.record_id, str) else None
-    if marker is None or marker["classification"] != "incomplete":
-        raise ValueError("Reconciliation requires an incomplete attestation ID.")
-    interval = pair(marker)
+    if marker is None or not needs_reconciliation(marker, selected, bindings):
+        raise ValueError("Reconciliation requires a superseded or incomplete attestation ID.")
+    previous = pair(marker)
+    interval = reconciliation_interval(marker, selected)
     if selected.get(interval) != [change.opening_run_id, change.closing_run_id]:
         raise ValueError("The interval must match the exact current selected opening and closing runs.")
     reason = calendar.interval_reason(*interval)
@@ -162,6 +194,8 @@ def reconcile_rows(rows, change, selected, calendar, bindings):
         raise ValueError(f"Reconciliation requires valid observation calendar coverage. {reason}")
     events = {key: row for key, row in rows.items()
               if row["classification"] not in ATTESTATIONS and pair(row) == interval}
+    if reconciliation_overlap(rows.values(), marker, interval):
+        raise ValueError("Resolve overlapping evidence before reconciling changed observation times.")
     if events.keys() != set(event_ids):
         raise ValueError("The reviewed event list must match every registered event in the interval.")
     if any(row["verification_status"] != "verified" or selection_changed(row, interval, selected, bindings)
@@ -172,6 +206,8 @@ def reconcile_rows(rows, change, selected, calendar, bindings):
         "source": f"review={change.review_ref}",
         "description": "Operator-reconciled external-flow completeness",
     }
+    if previous != interval:
+        rows[change.record_id].update(interval_start=interval[0].isoformat(), interval_end=interval[1].isoformat())
 
 
 def selected_runs(observations):
