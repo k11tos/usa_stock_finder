@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from krw_report_runner import newer_report_exists
+from krw_report_runner import CURRENT, newer_report_exists
 from tools.broker_equity import parse_broker_equity
 from tools.krw_dashboard import write_unavailable_dashboard
 from tools.krw_flow_evidence import (
@@ -21,7 +21,7 @@ from tools.krw_flow_evidence import (
     pair, read_rows, reconcile_rows, reconciliation_interval, reconciliation_overlap, selected_runs,
     selection_changed, write_rows,
 )
-from tools.krw_flow_journal import FlowJournal, digest, encode_json, journal_path
+from tools.krw_flow_journal import FlowJournal, digest, encode_json, evidence_revision, journal_path, ledger_revision
 from tools.krw_twr import ATTESTATIONS, OperatorFlowPolicy, load_external_flow_ledger, load_observation_calendar
 from tools.performance_report import DEFAULT_BENCHMARKS, KrwReportInputs, build_report
 from tools.report_publication import publish_report
@@ -62,7 +62,7 @@ class RegisterInputs:
 
     @property
     def revision(self):
-        return digest(encode_json([len(self.entries), digest(self.ledger)]))
+        return ledger_revision(self.ledger, self.entries)
 
 
 def _read_input(path, label):
@@ -133,6 +133,8 @@ def _identity(inputs, observations, paths, policy):
         "fetched_at_kst": None if selected is None else selected["fetched_at_kst"],
         "ledger_revision": inputs.revision,
         "input_revision": _input_revision(inputs, paths, policy),
+        "evidence_revision": evidence_revision(inputs.snapshots, inputs.calendar, inputs.revision,
+                                               asdict(policy), event_bindings(inputs.entries)),
     }
 
 
@@ -321,17 +323,26 @@ class FlowRegister:
     def _status(self, inputs):
         reports = []
         expected = _input_revision(inputs, self.paths, self.policy)
+        revision = evidence_revision(inputs.snapshots, inputs.calendar, inputs.revision,
+                                     asdict(self.policy), event_bindings(inputs.entries))
+        retry = {"generation_status": "retry_required"}
         for root in (self.paths.output, self.paths.output / "latest"):
             try:
                 summary = json.loads((root / "performance_summary.json").read_bytes())
-                identity = summary["operator_report"]
-                status = summary["generation_status"]
-                if identity["input_revision"] != expected:
-                    return {"generation_status": "retry_required"}
+                identity = summary.get("operator_report")
+                if identity:
+                    if identity["input_revision"] != expected:
+                        return retry
+                    status = summary["generation_status"]
+                else:
+                    identity = summary["scheduled_report"]
+                    if identity.get("freshness") not in CURRENT or identity.get("evidence_revision") != revision:
+                        return retry
+                    status = "failed" if summary.get("generation_status") == "failed" else "published"
                 reports.append({"generation_status": status, **identity})
-            except (FileNotFoundError, ValueError, KeyError, TypeError):
-                return {"generation_status": "retry_required"}
-        return reports[0] if reports[0] == reports[1] else {"generation_status": "retry_required"}
+            except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
+                return retry
+        return reports[0] if reports[0] == reports[1] else retry
 
     @contextmanager
     def _report_lock(self):

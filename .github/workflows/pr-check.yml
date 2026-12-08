@@ -112,5 +112,6 @@ jobs:
             stock-readiness:ci -B -m pytest -q -p no:cacheprovider \
             tests/test_krw_rollout_integration.py tests/test_verify_rollout.py \
             tests/test_krw_report_runner.py tests/test_krw_report_diagnostics.py \
+            tests/test_krw_flow_register.py tests/test_krw_flow_web.py \
             tests/test_update_krw_external_flows.py tests/test_update_krw_observation_calendar.py \
             tests/test_broker_equity_report.py

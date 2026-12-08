@@ -11,7 +11,7 @@ import shutil
 import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -108,6 +108,13 @@ class Client:
 @pytest.fixture
 def web(register, monkeypatch):
     seed(register, [])
+    with serve_register(register, monkeypatch) as client:
+        yield client
+
+
+@contextmanager
+def serve_register(register, monkeypatch):
+    """Serve existing evidence through the management socket."""
     with writer_lock(register.paths.calendar, "Calendar"), writer_lock(register.paths.ledger, "Ledger"):
         pass
     mounted = FlowRegister(register.paths, register.policy, read_only_calendar=True)
@@ -248,6 +255,9 @@ def test_scope_totals_and_failure_recovery(web, register, monkeypatch):
 
 def test_pending_web_generation_holds_scheduled_publication_lock(web, register, monkeypatch):
     monkeypatch.setattr(runner, "datetime", FixedTime)
+    monkeypatch.setenv("PERFORMANCE_REPORT_KRW_FLOW_POLICY", "operator_managed_v1")
+    monkeypatch.setenv("KRW_FLOW_CUTOVER_RUN", register.policy.effective_from_run_id)
+    monkeypatch.setenv("KRW_FLOW_CUTOVER_KST", register.policy.effective_from_kst)
     staged, release, scheduled = Event(), Event(), Event()
     build, generate = krw_flow_register._build_bundle, runner._generate_and_publish
 
@@ -277,7 +287,8 @@ def test_pending_web_generation_holds_scheduled_publication_lock(web, register, 
         result = later.result(timeout=10)
         assert result.publication == "published"
     assert summary(register)["scheduled_report"]["report_id"] == result.identity["report_id"]
-    assert "현재 입력으로 보고서 재생성 필요" in web.request("/")[2]
+    assert "보고서 생성 완료" in web.request("/")[2]
+    assert register.list()["report"]["report_id"] == result.identity["report_id"]
 
 
 def test_read_only_calendar_requires_the_existing_shared_sidecar(tmp_path):

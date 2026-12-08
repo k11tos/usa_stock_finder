@@ -312,3 +312,40 @@ def test_no_start_verification_compares_without_disclosing_values(change, error,
     result = capsys.readouterr().out
     assert error in result
     assert "private" not in result
+
+
+@pytest.mark.parametrize("override, error", [
+    (None, ""),
+    ("KRW_FLOW_CUTOVER_RUN=20261204_200002", "exact KST"),
+    ("KRW_FLOW_CUTOVER_KST=2026-12-04T20:00:01", "exact KST"),
+    ("KRW_FLOW_ORIGIN=https://user:private@example.test/", "private HTTPS"),
+    ("PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED=false", "and diagnostics"),
+    ("PERFORMANCE_REPORT_BENCHMARKS=IWM", "Effective environment changed"),
+])
+def test_operator_rollout_verifier_only_allows_policy_settings(override, error, tmp_path, monkeypatch, capsys):
+    import io
+
+    before = live_container()
+    before["Config"]["Env"] += [
+        "PERFORMANCE_REPORT_KRW_POST_COLLECTION=true", "PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED=true",
+        "MPLCONFIGDIR=/tmp/matplotlib",
+    ]
+    after = deepcopy(before)
+    after.update(Id="recreated", Image="sha256:reviewed")
+    after["State"].update(Status="created", StartedAt="0001-01-01T00:00:00Z")
+    env = dict(item.split("=", 1) for item in before["Config"]["Env"])
+    env.update(PERFORMANCE_REPORT_KRW_FLOW_POLICY="operator_managed_v1",
+               KRW_FLOW_CUTOVER_RUN="20261204_200000", KRW_FLOW_CUTOVER_KST="2026-12-04T20:00:01.123456789+09:00",
+               KRW_FLOW_ORIGIN="https://private.example.test")
+    if override:
+        key, value = override.split("=", 1)
+        env[key] = value
+    after["Config"]["Env"] = [f"{key}={value}" for key, value in env.items()]
+    backup = tmp_path / "before.json"
+    backup.write_text(json.dumps([before]), encoding="utf-8")
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps([after])))
+    assert main(["--already-live", "--operator-managed", "--before", str(backup),
+                 "--image-id", "sha256:reviewed"]) == bool(error)
+    result = capsys.readouterr().out
+    assert error in result
+    assert "20261204_200000" not in result and "example.test" not in result
