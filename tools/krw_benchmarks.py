@@ -79,7 +79,7 @@ def align_observations(series: pd.Series, fetched: pd.Series) -> pd.DataFrame:
 
 
 def compare_benchmarks(daily: pd.DataFrame, twr: pd.DataFrame, symbols: list[str],
-                       returns_validated: bool, *, offline: bool = False
+                       returns_validated: bool, *, offline: bool = False, operator_returns_computable: bool = False
                        ) -> tuple[pd.DataFrame, pd.DataFrame, dict, list[str]]:
     """Return normalized KRW indices, auditable source dates, metrics and safe warnings."""
     index = pd.DatetimeIndex(daily["run_date"])
@@ -100,7 +100,7 @@ def compare_benchmarks(daily: pd.DataFrame, twr: pd.DataFrame, symbols: list[str
             metrics["benchmark_unavailable_reasons"][symbol] = [reason]
         metrics["benchmark_data_source"] = "unavailable"
         return normalized, pd.DataFrame(columns=AUDIT_COLUMNS), metrics, [reason]
-    if not returns_validated or not symbols:
+    if not (returns_validated or operator_returns_computable) or not symbols:
         if symbols:
             for symbol in symbols:
                 metrics["benchmark_unavailable_reasons"][symbol] = ["Full-period portfolio TWR is not validated."]

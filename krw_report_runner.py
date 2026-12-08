@@ -17,16 +17,18 @@ import pandas as pd
 
 from performance_report_runner import _env_bool, _env_list
 from tools import broker_equity
+from tools.krw_dashboard import write_unavailable_dashboard
 from tools.krw_flow_evidence import apply_event_bindings, event_bindings
 from tools.krw_flow_journal import FlowJournal, FlowRecoveryRequired, require_settled
-from tools.krw_twr import DEFAULT_KRW_FLOWS, DEFAULT_OBSERVATION_CALENDAR, load_external_flow_ledger
-from tools.krw_twr import load_observation_calendar
+from tools.krw_twr import (DEFAULT_KRW_FLOWS, DEFAULT_OBSERVATION_CALENDAR, OPERATOR_FLOW_POLICY,
+                           OperatorFlowPolicy, load_external_flow_ledger, load_observation_calendar)
 from tools.performance_report import REPORT_CHARTS, KrwReportInputs, build_report
 from tools.report_publication import publish_report
 from tools.reviewed_csv import LOCK_TIMEOUT, read_locked, validated_copy, writer_lock
 
 logger = logging.getLogger(__name__)
 CURRENT = {"current_new", "current_persisted"}
+AVAILABLE_KRW_REPORT_STATES = {"validated", "computed_under_assumptions"}
 FRESHNESS_MESSAGES = {
     "missing": "The expected run has no persisted broker observation.",
     "rejected": "The expected observation or broker snapshot file failed validation.",
@@ -121,6 +123,8 @@ def _write_diagnostic(staged, outcome):
         "data_source": "broker_krw", "valuation_currency": "KRW",
         "scheduled_report": identity, "report_status": "invalid", "returns_validated": False,
         "start_date": None, "end_date": None, "cumulative_return_pct": None, "error": reason,
+        "generation_status": "failed" if outcome.generation == "failed" else "generated",
+        "observation_freshness": identity["freshness"], "report_returns_available": False,
     }
     staged.mkdir(exist_ok=True)
     report_id = identity["report_id"]
@@ -128,11 +132,18 @@ def _write_diagnostic(staged, outcome):
     (staged / "performance_report.md").write_text(
         f"# {title}\n\n{reason}\n\nPerformance: N/A.\n\nReport ID: {report_id}\n", encoding="utf-8",
     )
-    (staged / "index.html").write_text(
-        f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{title}</title>'
-        f'<h1>{title}</h1><p>{reason}</p><p>Performance: N/A.</p><p>Report ID: {report_id}</p></html>',
-        encoding="utf-8",
-    )
+    write_unavailable_dashboard(staged, outcome.summary)
+
+
+def _scheduled_flow_policy():
+    version = os.getenv("PERFORMANCE_REPORT_KRW_FLOW_POLICY", "strict")
+    if version == "strict":
+        return None
+    if version != OPERATOR_FLOW_POLICY:
+        raise ValueError("Unknown scheduled KRW flow policy.")
+    run = os.getenv("KRW_FLOW_CUTOVER_RUN", "")
+    timestamp = os.getenv("KRW_FLOW_CUTOVER_KST", "")
+    return OperatorFlowPolicy(run, timestamp)
 
 
 def _build(staged, outcome, captured, expected_run, collection, benchmarks):
@@ -146,12 +157,13 @@ def _build(staged, outcome, captured, expected_run, collection, benchmarks):
         _write_diagnostic(staged, outcome)
         outcome.generation = "generated"
         return
-    reviewed_ledger = validated_copy(ledger or b"", load_external_flow_ledger)
+    policy = _scheduled_flow_policy()
+    reviewed_ledger = validated_copy(ledger or b"", load_external_flow_ledger, allow_empty=policy is not None)
     apply_event_bindings(loaded, reviewed_ledger, bindings)
     inputs = KrwReportInputs(
         loaded,
         reviewed_ledger,
-        validated_copy(calendar or b"", load_observation_calendar),
+        validated_copy(calendar or b"", load_observation_calendar), policy,
     )
     validated = build_report(argparse.Namespace(
         data_source="broker_krw", output=staged, benchmarks=benchmarks,
@@ -175,7 +187,12 @@ def _build(staged, outcome, captured, expected_run, collection, benchmarks):
         outcome.evidence_issues.append(("snapshot_rejected", summary["start_date"], summary["end_date"]))
     outcome.summary = summary
     outcome.generation = "generated"
-    outcome.validation = "validated" if validated else "diagnostic"
+    if validated:
+        outcome.validation = "validated"
+    elif summary.get("returns_computable") is True:
+        outcome.validation = "computed_under_assumptions"
+    else:
+        outcome.validation = "diagnostic"
 
 
 def newer_report_exists(output, identity):
@@ -299,7 +316,7 @@ def main(argv=None) -> int:
     print(json.dumps(result.status()))
     if result.error == "invalid_expected_run":
         return 2
-    return int(result.validation != "validated" or result.publication != "published")
+    return int(result.validation not in AVAILABLE_KRW_REPORT_STATES or result.publication != "published")
 
 
 if __name__ == "__main__":

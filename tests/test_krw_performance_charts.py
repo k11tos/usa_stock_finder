@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import shutil
+import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -14,8 +16,9 @@ from test_krw_twr import attestation, flow, snapshot, write_csv, write_test_cale
 
 from performance_report_runner import run_performance_report_safely
 from tools import krw_benchmarks, performance_report
+from tools.krw_dashboard import write_unavailable_dashboard
 from tools.broker_equity import HEADERS, load_broker_equity
-from tools.krw_twr import FLOW_HEADERS, calculate_twr, load_external_flow_ledger
+from tools.krw_twr import FLOW_HEADERS, OperatorFlowPolicy, calculate_twr, load_external_flow_ledger
 
 
 @pytest.fixture
@@ -158,9 +161,9 @@ def test_full_output_contract_twr_charts_html_and_publishing(scenario, monkeypat
     charts = {}
     save_chart = performance_report._save_line_chart  # pylint: disable=protected-access
 
-    def capture_chart(data, path, title, label):
+    def capture_chart(data, path, title, label, **kwargs):
         charts[path.name] = (data.copy(), title, label)
-        save_chart(data, path, title, label)
+        save_chart(data, path, title, label, **kwargs)
 
     monkeypatch.setattr(performance_report, "_save_line_chart", capture_chart)
     assert performance_report.build_report(args) is True
@@ -169,7 +172,7 @@ def test_full_output_contract_twr_charts_html_and_publishing(scenario, monkeypat
     assert charts["drawdown.png"][0]["Portfolio TWR"].tolist() == [0, 0, -10]
     volatility = charts["twr_volatility.png"][0].iloc[-1, 0]
     assert volatility == pytest.approx(pd.Series([.1, -.1]).std(ddof=1) * np.sqrt(365.25) * 100)
-    assert charts["excess_return.png"][0].iloc[-1, 0] == pytest.approx(-29.7)
+    assert charts["excess_return.png"][0]["Portfolio − SPY (KRW)"].iloc[-1] == pytest.approx(-29.7)
     for _, title, label in charts.values():
         assert "$" not in title + label and "USD" not in title + label
     output = Path(args.output)
@@ -190,10 +193,13 @@ def test_full_output_contract_twr_charts_html_and_publishing(scenario, monkeypat
         assert not parser.stack
         for resource in parser.resources:
             assert (bundle / resource).is_file()
-        for text in ("Valuation currency: KRW", "Valid snapshots: 3", "Methodology:", "External flow history:",
-                     "Data Quality Warnings", "percentage points", "viewport", "grid-template-columns",
-                     "max-width: 100%"):
-            assert text in html
+        for value in ("유효 관측 3건", "보고서 세부 정보", "검증 완료", "-29.70%p", "viewport",
+                      "grid-template-columns", "max-width: 100%", "관측별 총자산 (만원)"):
+            assert value in html
+        assert html.index('scope="row">IWM') < html.index('scope="row">SPY')
+        assert summary["equity_change_krw"] == -16
+        assert summary["current_drawdown_pct"] == -10
+        assert "charts/twr_volatility.png" not in html
         for name in charts:
             with Image.open(bundle / "charts" / name) as image:
                 assert image.format == "PNG" and image.width > 0
@@ -231,9 +237,9 @@ def test_weekend_report_preserves_benchmark_dates_and_marks_mixed_volatility_na(
     charts = {}
     save_chart = performance_report._save_line_chart  # pylint: disable=protected-access
 
-    def capture(data, path, title, label):
+    def capture(data, path, title, label, **kwargs):
         charts[path.name] = (data.copy(), title)
-        save_chart(data, path, title, label)
+        save_chart(data, path, title, label, **kwargs)
 
     monkeypatch.setattr(performance_report, "_save_line_chart", capture)
     assert performance_report.build_report(args) is True
@@ -256,11 +262,14 @@ def test_weekend_report_preserves_benchmark_dates_and_marks_mixed_volatility_na(
         curve = pd.read_csv(bundle / "twr_curve.csv")
         assert len(curve) == 4 and pd.isna(curve.iloc[2]["daily_return"])
         assert curve.iloc[2]["interval_return"] == -.1
-        for report in ("index.html", "performance_report.md"):
-            text = (bundle / report).read_text()
-            assert "Annualized volatility: N/A" in text and "Mixed elapsed interval durations" in text
-            assert "3 / 3 actual observation intervals" in text
-            assert "Observation interval validation" in text
+        text = (bundle / "performance_report.md").read_text()
+        assert "Annualized volatility: N/A" in text and "Mixed elapsed interval durations" in text
+        assert "3 / 3 actual observation intervals" in text
+        assert "Observation interval validation" in text
+        html = (bundle / "index.html").read_text()
+        assert "연환산 변동성 N/A" in html
+        assert "twr_volatility.png" not in html
+        assert 'href="twr_curve.csv"' in html
     assert original == (equity_path.read_bytes(), ledger_path.read_bytes())
 
 
@@ -325,3 +334,139 @@ def test_comparison_reports_precise_unavailable_cause(scenario, symbol, cause):
     assert cause in " ".join(warnings)
     column = "fx_unavailable_reason" if symbol == "KRW=X" else "benchmark_unavailable_reason"
     assert audit[audit.asset == "SPY"][column].str.contains(cause, regex=False).all()
+
+
+def test_partial_dashboard_reports_only_unbroken_prefix(scenario):
+    args, _, equity_path, ledger_path = scenario
+    write_csv(equity_path, HEADERS, [snapshot(1, 100), snapshot(2, 160), snapshot(3, 144), snapshot(4, 175)])
+    write_csv(ledger_path, FLOW_HEADERS, [attestation(), flow(50), attestation(4)])
+    write_test_calendar(ledger_path.with_name("krw_observation_calendar.csv"), {1, 2, 3, 4})
+    assert performance_report.build_report(args) is False
+    bundle = Path(args.output)
+    summary = json.loads((bundle / "performance_summary.json").read_text())
+    html = (bundle / "index.html").read_text()
+    assert summary["continuous_prefix"] == {
+        "start_date": "2026-01-01", "end_date": "2026-01-02", "cumulative_return_pct": 10,
+        "current_drawdown_pct": 0, "max_drawdown_pct": 0, "assumed_interval_count": 0,
+    }
+    assert summary["end_date"] == "2026-01-04"
+    assert summary["cumulative_return_pct"] is None and summary["current_drawdown_pct"] is None
+    assert summary["latest_equity_krw"] == 175 and summary["equity_change_krw"] == 31
+    assert "2026-01-01 ~ 2026-01-02 KST · 검증 완료" in html
+    assert "기간 수익률 (TWR)</dt><dd>N/A" in html and "기간 수익률 (TWR)</dt><dd>+10.00%" in html
+    assert "charts/excess_return.png" not in html
+    assert (bundle / "charts/excess_return.png").is_file()
+    curve = pd.read_csv(bundle / "twr_curve.csv")
+    assert curve["twr_index"].iloc[2:].isna().all() and bool(curve["return_valid"].iloc[-1])
+
+
+def _dashboard_fixtures(scenario, tmp_path):
+    args, _, equity_path, ledger_path = scenario
+    write_csv(equity_path, HEADERS, [snapshot(1, 1_000_000), snapshot(2, 1_600_000), snapshot(3, 1_440_000)])
+    first_interval = [attestation(), flow(500_000)]
+    write_csv(ledger_path, FLOW_HEADERS, [*first_interval, attestation(3)])
+    observed = load_broker_equity().daily.iloc[-1]
+    identity = {"report_id": "synthetic-20260103", "run_id": observed["run_id"],
+                "observation_date": "2026-01-03", "freshness": "current_new",
+                "fetched_at_kst": observed["fetched_at_kst"]}
+    output = Path(args.output).parent
+    for state in ("stale", "fresh", "partial", "assumed"):
+        args.output = output / state
+        args.scheduled_report = None if state == "stale" else identity
+        if state == "partial":
+            write_csv(ledger_path, FLOW_HEADERS, first_interval)
+        if state == "assumed":
+            first = load_broker_equity().daily.iloc[0]
+            args.krw_inputs = performance_report.KrwReportInputs(
+                load_broker_equity(), load_external_flow_ledger(ledger_path),
+                performance_report.load_observation_calendar(),
+                OperatorFlowPolicy(first["run_id"], first["fetched_at_kst"]),
+            )
+        performance_report.build_report(args)
+    for state in ("pending", "failed"):
+        directory = tmp_path / state
+        directory.mkdir()
+        summary = {"operator_report": identity, "report_status": state, "returns_validated": False,
+                   "cumulative_return_pct": None, "generation_status": state}
+        (directory / "performance_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        write_unavailable_dashboard(directory, summary)
+    return output
+
+
+def test_dashboard_mobile_and_desktop_chromium(scenario, tmp_path, monkeypatch):
+    browser = shutil.which("chromium") or shutil.which("google-chrome")
+    node = shutil.which("node")
+    root = Path(__file__).resolve().parents[1]
+    if browser is None or node is None or subprocess.run(
+        [node, "-p", "require.resolve('playwright')"], cwd=root, check=False, capture_output=True, timeout=10,
+    ).returncode:
+        pytest.skip("Chromium and Node.js Playwright are required for the dashboard regression.")
+    monkeypatch.setenv("KRW_FLOW_ORIGIN", "https://flows.test")
+    output = _dashboard_fixtures(scenario, tmp_path)
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { chromium } = require('playwright');
+
+async function checkDashboard() {
+  const browser = await chromium.launch({ executablePath: process.argv[1], args: ['--no-sandbox'] });
+  const states = {
+    fresh: '최신 관측 수집 완료', stale: '오래된 관측', partial: '처음부터 계산 가능한 연속 구간',
+    assumed: '정상(입출금 미등록 0원 가정)', pending: '재생성 대기', failed: '재생성 실패'
+  };
+  try {
+    for (const width of [390, 1440]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, isMobile: width === 390 });
+      await page.route('http*://**/*', route => route.abort());
+      for (const [state, label] of Object.entries(states)) {
+        const folder = process.argv[2] + '/' + state;
+        const summary = JSON.parse(fs.readFileSync(folder + '/performance_summary.json', 'utf8'));
+        const html = fs.readFileSync(folder + '/index.html', 'utf8').replace(
+          /src="(charts\/[^"]+)"/g, (_, asset) =>
+            'data-asset="' + asset + '" src="data:image/png;base64,' + fs.readFileSync(folder + '/' + asset, 'base64') + '"'
+        );
+        await page.setContent(html, { waitUntil: 'load' });
+        assert.equal(await page.locator('html').getAttribute('lang'), 'ko');
+        assert.ok((await page.locator('main').innerText()).includes(label));
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+        assert.equal(await page.locator('details').getAttribute('open'), null);
+        assert.equal(await page.getByRole('link', { name: '외부 입출금 관리' }).getAttribute('href'),
+                     'https://flows.test/');
+        const available = !!summary.report_returns_available;
+        const value = summary.cumulative_return_pct;
+        const rendered = value == null ? 'N/A' : (value > 0 ? '+' : '') + value.toFixed(2) + '%';
+        if (summary.latest_observation_kst) {
+          assert.equal(await page.locator('.hero time').innerText(), summary.latest_observation_kst);
+          assert.equal(await page.locator('.balance').innerText(), summary.latest_equity_krw.toLocaleString('en') + ' 원');
+          assert.equal(await page.locator('.delta strong').innerText(), summary.equity_change_krw.toLocaleString('en') + ' 원');
+          assert.equal(await page.locator('.metrics dd').first().innerText(), rendered);
+          assert.equal(await page.locator('tbody th').first().innerText(), 'IWM');
+          assert.equal(await page.locator('img').evaluateAll(images => images.every(i => i.naturalWidth > 0)), true);
+          if (!available) assert.equal(await page.locator('img[data-asset*="excess_return"]').count(), 0);
+          if (state === 'assumed') {
+            assert.equal(summary.returns_validated, false);
+            assert.equal(summary.benchmark_excess_evidence, 'operator_assumed');
+            assert.notEqual(summary.excess_return_vs_IWM, null);
+          }
+        } else {
+          assert.match(await page.locator('main').innerText(), /N\/A/);
+          assert.equal(await page.locator('.hero, img').count(), 0);
+        }
+        const identity = summary.scheduled_report || summary.operator_report;
+        if (identity) {
+          await page.locator('details summary').click();
+          assert.match(await page.locator('details').innerText(), new RegExp(identity.report_id));
+          await page.locator('details summary').click();
+        }
+        await page.screenshot({ path: folder + '/dashboard-' + width + '.png', fullPage: true });
+      }
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+checkDashboard().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run([node, "-e", script, browser, str(output)], cwd=root, check=True, timeout=60)

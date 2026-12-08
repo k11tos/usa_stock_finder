@@ -49,7 +49,7 @@ from broker_equity_snapshot_runner import (
 from config import ConfigError, EnvironmentConfig, InvestmentConfig, ScheduleConfig, StrategyConfig
 from file_utils import load_json, read_csv_first_column, save_json
 from krw_report_diagnostics import diagnostics_enabled, notify_krw_report
-from krw_report_runner import ReportOutcome, post_collection_krw_enabled, run_krw_report
+from krw_report_runner import AVAILABLE_KRW_REPORT_STATES, ReportOutcome, post_collection_krw_enabled, run_krw_report
 from live_performance_logger import (
     append_account_snapshots,
     append_trade_signals,
@@ -1893,7 +1893,8 @@ def _run_post_collection_krw_report(run_id: str, run_date: str, collected: bool 
 
 def _send_post_collection_krw_metrics(result: ReportOutcome) -> None:
     if (
-        result.publication != "published" or not result.latest_published or result.validation != "validated"
+        result.publication != "published" or not result.latest_published
+        or result.validation not in AVAILABLE_KRW_REPORT_STATES
         or result.identity["freshness"] != "current_new"
         or os.getenv("PERFORMANCE_REPORT_TELEGRAM_ENABLED", "false").strip().lower() != "true"
     ):
@@ -1906,8 +1907,14 @@ def _send_post_collection_krw_metrics(result: ReportOutcome) -> None:
     )
     with open(summary_path, encoding="utf-8") as stream:
         published = json.load(stream)
-    if published.get("scheduled_report") == result.identity:
-        _send_daily_report(build_performance_summary_message(result.summary, report_url), optional_metrics=True)
+    if published.get("scheduled_report") != result.identity:
+        return
+    if result.validation == "computed_under_assumptions" and (
+            published != result.summary or published.get("returns_computable") is not True
+            or published.get("returns_validated") is not False
+            or published.get("report_status") != "computed_under_assumptions"):
+        return
+    _send_daily_report(build_performance_summary_message(result.summary, report_url), optional_metrics=True)
 
 
 def _load_performance_summary_if_enabled(report_generated: bool) -> str | None:

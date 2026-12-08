@@ -323,3 +323,61 @@ def test_many_evidence_spans_fit_in_one_telegram_message(setup):
     # pylint: disable=protected-access
     text = diagnostics._message(result(), spans * 25 + [replace(ep, delivery="recovery") for ep in spans], True)
     assert len(text.encode("utf-16-le")) <= 8192
+
+
+@pytest.mark.parametrize("old_delivered", [True, False])
+def test_policy_transition_retires_missing_episode_without_claiming_recovery(setup, old_delivered):
+    path, send, result, output = setup
+    if not old_delivered:
+        send.side_effect = RuntimeError("synthetic failure")
+    diagnostics.notify_krw_report(result(evidence=[missing(4, 5)]), "new", path=path)
+    assert state(path)["episodes"][0]["delivery"] == ("sent" if old_delivered else "pending")
+    send.reset_mock(side_effect=True)
+
+    assumed = result(6, benchmark="available")
+    assumed.validation = "computed_under_assumptions"
+    assumed.summary.update(returns_computable=True, report_status="computed_under_assumptions",
+                           computable_flow_ranges=[["assumed", "2026-01-04", "2026-01-06"]])
+    def publish():
+        for target in (output, output / "latest"):
+            (target / "performance_summary.json").write_text(json.dumps(assumed.summary), encoding="utf-8")
+
+    publish()
+    diagnostics.notify_krw_report(assumed, "new", path=path)
+    assert state(path)["episodes"] == []
+    send.assert_not_awaited()
+    diagnostics.notify_krw_report(assumed, "unchanged", path=path)
+    send.assert_not_awaited()
+
+    # An unrelated provider failure still sends once and retries after failed delivery.
+    assumed.summary["benchmark_status"]["SPY"] = "unavailable"
+    publish()
+    send.side_effect = RuntimeError("synthetic failure")
+    diagnostics.notify_krw_report(assumed, "new", path=path)
+    assert "[benchmark_unavailable]" in payload(send)
+    assert "운영자 입출금 가정 적용" in payload(send)
+    assert "복구 확인" not in payload(send) and "flow_missing" not in payload(send)
+    assert state(path)["episodes"][0]["delivery"] == "pending"
+    send.side_effect = None
+    diagnostics.notify_krw_report(assumed, "unchanged", path=path)
+    diagnostics.notify_krw_report(assumed, "unchanged", path=path)
+    assert send.await_count == 2
+    assumed.summary["benchmark_status"]["SPY"] = "available"
+    publish()
+    diagnostics.notify_krw_report(assumed, "unchanged", path=path)
+    assert "복구 확인 [benchmark_unavailable]" in payload(send)
+    assert "운영자 입출금 가정 적용" in payload(send)
+    assert state(path)["episodes"] == []
+
+
+def test_partial_policy_cannot_retire_missing_flow_outside_computable_coverage(setup):
+    path, send, result, output = setup
+    diagnostics.notify_krw_report(result(6, evidence=[missing(4, 5), missing(5, 6)]), "new", path=path)
+    assumed = result(7, evidence=[("calendar_gap", "2026-01-06", "2026-01-07")])
+    assumed.summary.update(returns_computable=False,
+                           computable_flow_ranges=[["assumed", "2026-01-05", "2026-01-06"]])
+    for target in (output, output / "latest"):
+        (target / "performance_summary.json").write_text(json.dumps(assumed.summary), encoding="utf-8")
+    diagnostics.notify_krw_report(assumed, "new", path=path)
+    assert "[calendar_gap]" in payload(send) and "복구 확인" not in payload(send)
+    assert {episode["code"] for episode in state(path)["episodes"]} == {"calendar_gap", "flow_missing"}

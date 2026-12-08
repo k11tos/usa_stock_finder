@@ -377,13 +377,16 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
             reasons.append("The effective KRW flow policy observation is absent or superseded in this selection.")
     if len(observations) < 2:
         reasons.append("At least two validated broker observations are required.")
-    endpoints_valid = bool(observations)
+    opening_valid = closing_valid = bool(observations)
     if observations:
-        for requested, actual in ((start_date, observations[0]["run_date"]),
-                                  (end_date, observations[-1]["run_date"])):
-            if requested and pd.Timestamp(requested).normalize() != pd.Timestamp(actual).normalize():
-                endpoints_valid = False
-                reasons.append("Requested period endpoint has no validated equity; full-period TWR is N/A.")
+        if start_date:
+            opening = pd.Timestamp(observations[0]["run_date"]).normalize()
+            opening_valid = pd.Timestamp(start_date).normalize() == opening
+        if end_date:
+            closing = pd.Timestamp(observations[-1]["run_date"]).normalize()
+            closing_valid = pd.Timestamp(end_date).normalize() == closing
+        if not (opening_valid and closing_valid):
+            reasons.append("Requested period endpoint has no validated equity; full-period TWR is N/A.")
         rows.append({
             "run_date": observations[0]["run_date"], "interval_start": None,
             "interval_end": observations[0]["fetched_at_kst"], "flow_status": "baseline",
@@ -393,7 +396,8 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
             "flow_policy_covered": False, "return_computable": False, "return_provenance": "baseline",
         })
     index, peak = Fraction(100), Fraction(100)
-    chain_valid = endpoints_valid and not rejected_records
+    prefix_index = None
+    chain_valid = opening_valid and not rejected_records
     if not chain_valid and rows:
         rows[0].update(twr_index=None, drawdown_pct=None)
     for i, (previous, current) in enumerate(zip(observations, observations[1:])):
@@ -425,6 +429,7 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
                 if not math.isfinite(row["twr_index"]):
                     raise OverflowError
                 row["drawdown_pct"] = float((index / peak - 1) * 100)
+                prefix_index = index
             except OverflowError:
                 chain_valid = False
                 row.update(twr_index=None, drawdown_pct=None)
@@ -432,19 +437,33 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
         rows.append(row)
     columns = CURVE_COLUMNS if flow_policy is None else CURVE_COLUMNS + OPERATOR_CURVE_COLUMNS
     curve = pd.DataFrame(rows, columns=columns)
-    complete = bool(chain_valid and len(observations) >= 2)
+    complete = bool(chain_valid and closing_valid and len(observations) >= 2)
     statuses = curve["flow_status"].iloc[1:].tolist()
     flow_status = "unknown"
-    if statuses and VERIFIED_FLOW_STATUSES.issuperset(statuses) and endpoints_valid and not rejected_records:
+    if (statuses and VERIFIED_FLOW_STATUSES.issuperset(statuses)
+            and opening_valid and closing_valid and not rejected_records):
         flow_status = "verified_nonzero" if "verified_nonzero" in statuses else "verified_zero"
     _, volatility_metrics = interval_volatility(curve)
+    prefix = None
+    if prefix_index is not None:
+        chained = curve.loc[curve["twr_index"].notna()]
+        prefix = {
+            "start_date": pd.Timestamp(chained["run_date"].iloc[0]).date().isoformat(),
+            "end_date": pd.Timestamp(chained["run_date"].iloc[-1]).date().isoformat(),
+            "cumulative_return_pct": float((prefix_index / 100 - 1) * 100),
+            "current_drawdown_pct": float(chained["drawdown_pct"].iloc[-1]),
+            "max_drawdown_pct": float(chained["drawdown_pct"].min()),
+            "assumed_interval_count": int(chained["flow_status"].isin(ASSUMED_FLOW_STATUSES).sum()),
+        }
     summary = {
+        "continuous_prefix": prefix,
+        "current_drawdown_pct": prefix["current_drawdown_pct"] if complete else None,
         "report_kind": "krw_time_weighted_return",
         "observation_calendar_policy": "explicit_verified_kst_dates_v1",
         "returns_validated": complete and all(curve["return_valid"].iloc[1:]),
         "external_cash_flow_completeness": flow_status, "timing_convention": TIMING_CONVENTION,
-        "cumulative_return_pct": float((index / 100 - 1) * 100) if complete else None,
-        "max_drawdown_pct": float(curve["drawdown_pct"].min()) if complete else None,
+        "cumulative_return_pct": prefix["cumulative_return_pct"] if complete else None,
+        "max_drawdown_pct": prefix["max_drawdown_pct"] if complete else None,
         **volatility_metrics,
         "volatility_scope": "full_period" if complete else "valid_returns_only_incomplete_period",
         "valid_interval_return_count": int(curve["return_valid"].sum()),
@@ -463,7 +482,20 @@ def calculate_twr(daily: pd.DataFrame, ledger: ExternalFlowLedger, *, start_date
 def _operator_summary(curve, policy, anchor_selected, ledger_initialized, complete):
     counts = curve["return_provenance"].iloc[1:].value_counts()
     covered = curve.loc[curve["flow_policy_covered"].eq(True)]
+    evidence_ranges = []
+    for row in curve.iloc[1:].itertuples(index=False):
+        if not row.return_computable:
+            continue
+        evidence = "assumed" if row.return_provenance in ASSUMED_FLOW_STATUSES else "verified"
+        start, end = row.interval_start[:10], row.interval_end[:10]
+        if start >= end:
+            continue
+        if evidence_ranges and evidence_ranges[-1][0] == evidence and evidence_ranges[-1][2] == start:
+            evidence_ranges[-1][2] = end
+        else:
+            evidence_ranges.append([evidence, start, end])
     return {
+        "computable_flow_ranges": evidence_ranges,
         "flow_policy": {
             "version": OPERATOR_FLOW_POLICY,
             "effective_from_run_id": policy.effective_from_run_id,

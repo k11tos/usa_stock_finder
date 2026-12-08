@@ -6,7 +6,7 @@ import shutil
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from html import escape
+from decimal import Decimal
 from pathlib import Path
 from textwrap import fill
 
@@ -20,20 +20,22 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # pylint: disable=wrong-import-position,ungrouped-imports
 
 if __package__:
-    from .broker_equity import BrokerEquityData, locked_broker_equity
+    from .broker_equity import KST, STALE_AFTER_DAYS, BrokerEquityData, locked_broker_equity
     from .krw_flow_evidence import apply_event_bindings, event_bindings
     from .krw_flow_journal import FlowJournal, require_settled
     from .reviewed_csv import LOCK_TIMEOUT, writer_lock
     from .krw_benchmarks import compare_benchmarks
+    from .krw_dashboard import write_dashboard
     from .krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
                           ExternalFlowLedger, ObservationCalendar, OperatorFlowPolicy, calculate_twr,
                           interval_volatility, load_external_flow_ledger, load_observation_calendar)
 else:  # Support the existing `python tools/performance_report.py` entry point.
-    from broker_equity import BrokerEquityData, locked_broker_equity
+    from broker_equity import KST, STALE_AFTER_DAYS, BrokerEquityData, locked_broker_equity
     from krw_flow_evidence import apply_event_bindings, event_bindings
     from krw_flow_journal import FlowJournal, require_settled
     from reviewed_csv import LOCK_TIMEOUT, writer_lock
     from krw_benchmarks import compare_benchmarks
+    from krw_dashboard import write_dashboard
     from krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
                          ExternalFlowLedger, ObservationCalendar, OperatorFlowPolicy, calculate_twr,
                          interval_volatility, load_external_flow_ledger, load_observation_calendar)
@@ -56,23 +58,8 @@ KRW_RETURN_CAVEAT = (
 KRW_OPERATOR_CAVEAT = (
     "Raw equity changes are separate from investment returns. TWR can use operator-assumed external-flow "
     "completeness in the declared scope. Boundary timing and reviewed calendar coverage are required. "
-    "Benchmark comparisons in this report require verified full-period TWR. CAGR remains N/A."
+    "Benchmark excess returns use the portfolio TWR evidence status when comparisons are available. CAGR remains N/A."
 )
-REPORT_CSS = """
-* { box-sizing: border-box; }
-body { margin: 0 auto; padding: 1rem; max-width: 64rem; font: 16px/1.5 system-ui, sans-serif;
-       color: #172334; background: #f7f9fc; overflow-wrap: anywhere; }
-h1 { font-size: clamp(1.4rem, 4vw, 2rem); }
-figure { margin: 1rem 0; padding: .5rem; background: white; border-radius: .5rem; min-width: 0; }
-img { display: block; width: 100%; max-width: 100%; height: auto; }
-figcaption { font-size: .95rem; padding: .5rem; }
-.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
-           gap: .5rem; padding: 0; list-style: none; }
-.metrics li { padding: .75rem; border: 1px solid #d7dfeb; border-radius: .5rem; background: white; min-width: 0; }
-.warnings { border-left: 4px solid #a95500; padding-left: 1rem; }
-@media (max-width: 480px) { body { padding: .65rem; } figure { padding: 0; } }
-"""
-
 DEFAULT_SNAPSHOTS = "data/live/account_snapshots.csv"
 DEFAULT_CASH_FLOWS = "data/live/cash_flows.csv"
 DEFAULT_TRADES = "data/live/trade_signals.csv"
@@ -540,25 +527,35 @@ def _save_line_chart(
     output_path: Path,
     title: str,
     y_label: str,
+    *,
+    krw: bool = False,
+    observations_only: bool = False,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig, ax = plt.subplots(figsize=(5.5, 4.5))
+    fig, ax = plt.subplots(figsize=(6.4, 3.6) if krw else (5.5, 4.5))
     if not data.empty and data.notna().any().any():
         for column in data.columns:
-            marker = "o" if data[column].notna().sum() == 1 else None
-            ax.plot(data.index, data[column], label=fill(str(column), 30), linewidth=2, marker=marker)
-        ax.legend(loc="upper left", fontsize=12, framealpha=0.9)
+            marker = "o" if observations_only or data[column].notna().sum() == 1 else None
+            ax.plot(data.index, data[column], label=fill(str(column), 30), linewidth=2, marker=marker,
+                    linestyle="none" if observations_only else "-", markersize=3 if observations_only else None)
+        if not krw or len(data.columns) > 1:
+            ax.legend(loc="upper left", fontsize=10 if krw else 12, framealpha=0.9)
     else:
         ax.text(0.5, 0.5, "N/A — no validated data available", ha="center", va="center", transform=ax.transAxes)
     ax.set_title(fill(title, 45), fontsize=13)
-    ax.set_xlabel("Date", fontsize=12)
+    if not krw:
+        ax.set_xlabel("Date", fontsize=12)
     ax.set_ylabel(y_label, fontsize=12)
     ax.grid(True, alpha=0.3)
-    ax.tick_params(labelsize=11)
+    ax.tick_params(labelsize=13 if krw else 11)
     if isinstance(data.index, pd.DatetimeIndex) and len(data.index):
         positions = np.linspace(0, len(data.index) - 1, min(4, len(data.index)), dtype=int)
         ax.set_xticks(data.index[positions])
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
+        if krw:
+            first, last = data.index[0], data.index[-1]
+            margin = max((last - first) * .05, pd.Timedelta(hours=12))
+            ax.set_xlim(first - margin, last + margin)
     fig.autofmt_xdate(rotation=30)
     fig.tight_layout()
     fig.savefig(output_path, dpi=150)
@@ -604,43 +601,48 @@ def cagr_pct(series: pd.Series, start: pd.Timestamp, end: pd.Timestamp) -> float
 
 
 def _write_krw_charts(daily: pd.DataFrame, twr: pd.DataFrame, benchmark_index: pd.DataFrame,
-                      summary: dict, output_dir: Path) -> list[tuple[str, str]]:
+                      summary: dict, output_dir: Path) -> list[tuple[str, str, bool]]:
     """Keep raw assets separate from the uninterrupted validated performance prefix."""
     prefix = twr.set_index("run_date")
     cumulative = prefix[["twr_index"]].rename(columns={"twr_index": "Portfolio TWR (KRW)"})
     drawdown = prefix[["drawdown_pct"]].rename(columns={"drawdown_pct": "Portfolio TWR"})
-    if not twr.get("return_computable", twr["return_valid"]).any():
+    if summary["continuous_prefix"] is None:
         cumulative[:] = np.nan
         drawdown[:] = np.nan
+    else:
+        cumulative = cumulative.dropna()
+        drawdown = drawdown.dropna()
     excess = pd.DataFrame(index=cumulative.index)
-    for symbol in benchmark_index:
+    for symbol in sorted(benchmark_index, key=lambda symbol: (symbol != "IWM", symbol)):
         cumulative[f"{symbol} (KRW total return)"] = benchmark_index[symbol]
         excess[f"Portfolio − {symbol} (KRW)"] = prefix["twr_index"] - benchmark_index[symbol]
-    # Share the summary's duration eligibility; do not chart a daily-only subset
-    # when the selected period contains mixed observation durations.
     values, _ = interval_volatility(twr)
-    volatility = pd.DataFrame({"TWR valid-sample volatility": values.to_numpy()}, index=prefix.index)
-    scope = ("full period" if summary.get("returns_computable", summary["returns_validated"])
-             else "valid samples; incomplete period")
+    volatility = pd.DataFrame({"TWR interval volatility": values.to_numpy()}, index=prefix.index)
+    scope = ("full period" if summary["report_returns_available"] else "valid samples; incomplete period")
     if summary["volatility_unavailable_reason"]:
         scope = "N/A: " + summary["volatility_unavailable_reason"]
     raw = daily.set_index("run_date")[["total_asset_krw"]].rename(columns={"total_asset_krw": "Broker total assets"})
+    index_title = "Portfolio and benchmarks" if not benchmark_index.empty else "Portfolio TWR"
     charts = [
-        (RAW_KRW_CHART, raw, "Raw broker total assets (KRW)", "Total assets (KRW)"),
-        ("cumulative_return.png", cumulative, "TWR and benchmarks (KRW; base 100)", "Performance index (base 100)"),
-        ("drawdown.png", drawdown, "TWR drawdown (unbroken prefix)", "TWR drawdown (%)"),
+        (RAW_KRW_CHART, raw / 10_000, "KIS portfolio · actual observations", "KRW × 10,000"),
+        ("cumulative_return.png", cumulative, index_title, "KRW performance index (base 100)"),
+        ("drawdown.png", drawdown, "Portfolio index vs running peak", "Drawdown (%)"),
         (VOLATILITY_CHART, volatility, f"TWR annualized volatility ({scope})", "Annualized volatility (%)"),
-        ("excess_return.png", excess, "Excess cumulative TWR versus benchmarks (KRW)",
-         "Excess return (percentage points)"),
+        ("excess_return.png", excess, "Cumulative excess return (KRW)", "Excess return (percentage points)"),
     ]
     counts = summary.get("interval_return_counts", {})
-    if any(counts.get(status) for status in ASSUMED_FLOW_STATUSES):
-        charts = [charts[0], *((name, values, title + " · Operator assumptions apply", label)
-                               for name, values, title, label in charts[1:])]
-    for name, values, title, label in charts:
-        _save_line_chart(values, output_dir / "charts" / name, title, label)
-    return [(name, title) for name, _, title, _ in charts]
-
+    prefix_assumed = (summary["continuous_prefix"] or {}).get("assumed_interval_count", 0)
+    results = []
+    for name, data, title, label in charts:
+        uses_assumptions = (any(counts.get(status) for status in ASSUMED_FLOW_STATUSES)
+                            if name == VOLATILITY_CHART else prefix_assumed and name != RAW_KRW_CHART)
+        if uses_assumptions:
+            title += " · Operator assumptions apply"
+        _save_line_chart(data, output_dir / "charts" / name, title, label, krw=True,
+                         observations_only=name in {RAW_KRW_CHART, VOLATILITY_CHART})
+        usable_points = int(data.notna().any(axis=1).sum())
+        results.append((name, title, usable_points >= (2 if name == VOLATILITY_CHART else 1)))
+    return results
 
 @dataclass
 class KrwReportInputs:
@@ -671,15 +673,16 @@ def _load_krw_report_inputs(args: argparse.Namespace) -> KrwReportInputs:
 def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool:
     inputs = getattr(args, "krw_inputs", None) or _load_krw_report_inputs(args)
     identity = getattr(args, "scheduled_report", None)
-    if inputs.flow_policy is not None and identity is not None:
-        raise ValueError("Scheduled KRW reports require strict external-flow verification.")
     loaded = inputs.observations
     daily = loaded.daily
     ledger = inputs.ledger
     rejected = loaded.rejected_records or (inputs.flow_policy is not None and loaded.ambiguous_selection)
+    issues = getattr(args, "evidence_issues", None)
+    if issues is None:
+        issues = []
     twr, metrics = calculate_twr(daily, ledger, start_date=args.start_date, end_date=args.end_date,
-                                 rejected_records=rejected, calendar=inputs.calendar,
-                                 issues=getattr(args, "evidence_issues", None), flow_policy=inputs.flow_policy)
+                                 rejected_records=rejected, calendar=inputs.calendar, issues=issues,
+                                 flow_policy=inputs.flow_policy)
     twr.to_csv(output_dir / "twr_curve.csv", index=False)
     if daily.empty:
         loaded.warnings.append("No valid broker KRW observations found for the selected period.")
@@ -689,13 +692,11 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
     if loaded.original_csv_bytes is None:
         original_path.unlink(missing_ok=True)
         original_description = "Original snapshot input unavailable; no original-input artifact was retained."
-        original_link = "Original snapshot input unavailable"
     else:
         original_path.write_bytes(loaded.original_csv_bytes)
         original_description = (
             "Original records, including rejected and superseded rows, are preserved in broker_equity_observations.csv."
         )
-        original_link = '<a href="broker_equity_observations.csv">Original observations (includes rejected records)</a>'
     summary = {
         "data_source": "broker_krw",
         "valuation_currency": "KRW",
@@ -711,11 +712,16 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
                                   + metrics["observation_gap_warnings"]),
         **metrics,
     }
+    _add_dashboard_metrics(summary, daily, identity)
     operator_report = getattr(args, "operator_report", None)
-    benchmark_options = {"offline": True} if operator_report is not None else {}
+    # Only the scheduled consumer opts into assumption-based TWR for excess returns.
+    assumed_comparison = identity is not None and summary.get("returns_computable", False)
     benchmark_index, benchmark_curve, benchmark_metrics, benchmark_warnings = compare_benchmarks(
-        daily, twr, args.benchmarks, summary["returns_validated"], **benchmark_options,
+        daily, twr, args.benchmarks, summary["returns_validated"], offline=operator_report is not None,
+        operator_returns_computable=assumed_comparison,
     )
+    if not summary["returns_validated"] and "available" in benchmark_metrics["benchmark_status"].values():
+        summary["benchmark_excess_evidence"] = "operator_assumed"
     summary.update(benchmark_metrics)
     summary["data_quality_warnings"].extend(benchmark_warnings)
     summary["valid_snapshot_count"] = len(daily)
@@ -732,7 +738,7 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
         ("validated_with_warnings" if summary["data_quality_warnings"] else "validated")
         if summary["returns_validated"] else "invalid"
     )
-    if summary.get("returns_computable") and not summary["returns_validated"]:
+    if summary["report_returns_available"] and not summary["returns_validated"]:
         summary["report_status"] = "computed_under_assumptions"
     elif not summary["returns_validated"]:
         summary["error"] = "Full-period KRW performance is not validated; this bundle is diagnostic only."
@@ -794,7 +800,7 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
         f"- Requested period: {args.start_date or 'all available'} to {args.end_date or 'all available'}",
         *(f"- {line}" for line in metric_lines),
         "", "[Observation interval validation and TWR index](twr_curve.csv)",
-        *(f"![{title}](charts/{name})" for name, title in charts if name != RAW_KRW_CHART),
+        *(f"![{title}](charts/{name})" for name, title, _ in charts if name != RAW_KRW_CHART),
         "", "## Benchmark methodology", "", summary["benchmark_methodology"],
         "[Aligned benchmark and FX observations](benchmark_curve.csv)",
         "", caveat, "", "## Raw Equity", "",
@@ -804,32 +810,36 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
         "", "## Data Quality Warnings", "", *(f"- {warning}" for warning in warnings),
     ]
     (output_dir / "performance_report.md").write_text("\n".join(lines), encoding="utf-8")
-    warning_html = "".join(f"<li>{escape(warning)}</li>" for warning in warnings)
-    chart_html = "".join(
-        f'<figure><img src="charts/{name}" alt="{escape(title)}"><figcaption>{escape(title)}</figcaption></figure>'
-        for name, title in charts
-    )
-    html = f'''<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Broker KRW TWR and Equity Report</title><style>{REPORT_CSS}</style></head><body>
-<h1>Broker KRW TWR and Equity Report</h1>
-<p>Data source: broker_krw · Currency: KRW · Period: {period}</p>
-<p>Requested period: {escape(args.start_date or 'all available')} to {escape(args.end_date or 'all available')}</p>
-<p>{caveat}</p>
-<ul class="metrics">{''.join(f'<li>{escape(line)}</li>' for line in metric_lines)}</ul>
-<h2>Data Quality Warnings</h2><ul class="warnings">{warning_html}</ul>
-<p><a href="twr_curve.csv">Observation interval validation and TWR index</a></p>
-{chart_html}
-<h2>Benchmark methodology</h2><p>{escape(summary['benchmark_methodology'])}</p>
-<p><a href="benchmark_curve.csv">Aligned benchmark and FX observations</a></p>
-<p>Raw broker observations are never interpolated, smoothed, converted or spliced to legacy USD data.</p>
-<p><a href="equity_curve.csv">Selected observations</a> ·
-{original_link}</p>
-</body></html>'''
-    (output_dir / "index.html").write_text(html, encoding="utf-8")
+    issue_codes = {code for code, _, _ in issues}
+    if rejected:
+        issue_codes.add("snapshot_rejected")
+    write_dashboard(output_dir, summary, [name for name, _, visible in charts if visible],
+                    issue_codes, loaded.original_csv_bytes is not None)
     _publish_report_bundles(output_dir, args)
     return summary["returns_validated"]
 
+
+
+def _add_dashboard_metrics(summary, daily, identity):
+    summary.update(
+        report_returns_available=summary.get("returns_computable", summary["returns_validated"]),
+        latest_observation_kst=None, previous_observation_kst=None, equity_change_krw=None,
+        observation_freshness="missing",
+    )
+    if daily.empty:
+        return
+    latest = daily.iloc[-1]
+    summary["latest_observation_kst"] = latest["fetched_at_kst"]
+    age = (datetime.now(KST).date() - latest["run_date"].date()).days
+    summary["observation_freshness"] = (
+        identity["freshness"] if identity else "stale" if age > STALE_AFTER_DAYS else "within_age_window"
+    )
+    if len(daily) > 1:
+        previous = daily.iloc[-2]
+        summary["previous_observation_kst"] = previous["fetched_at_kst"]
+        summary["equity_change_krw"] = float(
+            Decimal(str(latest["total_asset_krw"])) - Decimal(str(previous["total_asset_krw"]))
+        )
 
 def _operator_report_lines(summary: dict) -> list[str]:
     policy = summary["flow_policy"]

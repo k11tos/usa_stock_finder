@@ -384,6 +384,16 @@ def test_missing_requested_endpoint_is_not_partial_period_return(inputs):
     assert "Requested period endpoint" in " ".join(summary["twr_unavailable_reasons"])
 
 
+def test_missing_requested_closing_only_preserves_available_prefix(inputs):
+    _, summary = compute(inputs, [snapshot(1, 100), snapshot(2, 120)], [attestation()],
+                         start_date="2026-01-01", end_date="2026-01-03")
+    assert summary["cumulative_return_pct"] is None
+    assert summary["current_drawdown_pct"] is None
+    assert not summary["returns_validated"]
+    assert summary["continuous_prefix"]["end_date"] == "2026-01-02"
+    assert summary["continuous_prefix"]["cumulative_return_pct"] == 20
+
+
 def test_attestation_must_match_selected_snapshot_instants(inputs):
     _, summary = compute(inputs, [snapshot(1, 100), snapshot(2, 120, fetched_at_kst=stamp(2).replace("16:", "17:"))],
                          [attestation()])
@@ -414,7 +424,7 @@ def test_full_report_publishing_and_legacy_isolation(inputs, tmp_path, monkeypat
         assert summary["cumulative_return_pct"] == -1
         assert summary["cumulative_return_SPY_pct"] is None
         assert pd.read_csv(bundle / "twr_curve.csv")["twr_index"].tolist() == [100, 110, 99]
-        assert "Investment returns: -1.00%" in (bundle / "index.html").read_text()
+        assert "기간 수익률 (TWR)</dt><dd>-1.00%" in (bundle / "index.html").read_text()
         assert "verified_nonzero" in (bundle / "performance_report.md").read_text()
         assert (bundle / "charts/cumulative_return.png").stat().st_size > 0
     assert "TWR): -1.00%" in build_performance_summary_message(summary, None)
@@ -423,7 +433,7 @@ def test_full_report_publishing_and_legacy_isolation(inputs, tmp_path, monkeypat
     performance_report.build_report(args)
     summary = json.loads((Path(args.output) / "latest/performance_summary.json").read_text())
     assert summary["cumulative_return_pct"] is None
-    assert "Investment returns: N/A" in (Path(args.output) / "latest/index.html").read_text()
+    assert "기간 수익률 (TWR)</dt><dd>N/A" in (Path(args.output) / "latest/index.html").read_text()
     assert pd.read_csv(Path(args.output) / "latest/twr_curve.csv")["twr_index"].iloc[1:].isna().all()
 
 

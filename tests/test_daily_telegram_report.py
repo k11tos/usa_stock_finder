@@ -562,7 +562,8 @@ def test_opt_in_daily_delivery_failure_preserves_early_exit(daily_run, monkeypat
     report_krw.assert_not_called()
 
 
-def test_opt_in_main_reports_the_observation_persisted_by_its_collector(daily_run, monkeypatch):
+@pytest.mark.parametrize("operator_policy", [False, True])
+def test_opt_in_main_reports_the_observation_persisted_by_its_collector(daily_run, monkeypatch, operator_policy):
     from pathlib import Path
 
     import krw_report_runner
@@ -581,7 +582,13 @@ def test_opt_in_main_reports_the_observation_persisted_by_its_collector(daily_ru
     data = Path("data/live")
     data.mkdir(parents=True)
     write_records(data / "broker_equity_snapshots.csv", [dict(record(), fetched_at_kst=OPEN)])
-    write_csv(data / "krw_external_flows.csv", FLOW_HEADERS, [attestation(interval_start=OPEN, interval_end=CLOSE)])
+    attestations = [attestation(interval_start=OPEN, interval_end=CLOSE)]
+    if operator_policy:
+        monkeypatch.setenv("PERFORMANCE_REPORT_KRW_FLOW_POLICY", "operator_managed_v1")
+        monkeypatch.setenv("KRW_FLOW_CUTOVER_RUN", "20260101_160000")
+        monkeypatch.setenv("KRW_FLOW_CUTOVER_KST", OPEN)
+        attestations = []
+    write_csv(data / "krw_external_flows.csv", FLOW_HEADERS, attestations)
     write_test_calendar(data / "krw_observation_calendar.csv", {1, 2})
 
     def fetch_current():
@@ -598,7 +605,12 @@ def test_opt_in_main_reports_the_observation_persisted_by_its_collector(daily_ru
     assert summary["scheduled_report"]["fetched_at_kst"] == CLOSE
     assert summary["end_date"] == DAY
     assert summary["cumulative_return_pct"] == pytest.approx(5)
-    assert "투자 수익률 (TWR): +5.00%" in sent_messages(daily_run)[1]
+    messages = sent_messages(daily_run)
+    assert_trade_details(messages[0])
+    assert len(messages) == 2
+    assert "투자 수익률 (TWR): +5.00%" in messages[1]
+    assert ("운영자 입출금 가정 적용" in messages[1]) is operator_policy
+    assert summary["returns_validated"] is not operator_policy
 
     # An already persisted run is still reportable, with no second broker fetch
     # or repeated optional metrics. The daily digest is sent once per execution.
@@ -608,6 +620,7 @@ def test_opt_in_main_reports_the_observation_persisted_by_its_collector(daily_ru
     summary = json.loads(daily_run["summary_path"].read_text(encoding="utf-8"))
     assert summary["scheduled_report"]["freshness"] == "current_persisted"
     assert_trade_details(sent_message(daily_run))
+    assert len(sent_messages(daily_run)) == 1
 
 
 @pytest.mark.parametrize("has_trades", [True, False])

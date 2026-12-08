@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from krw_report_runner import newer_report_exists
 from tools.broker_equity import parse_broker_equity
+from tools.krw_dashboard import write_unavailable_dashboard
 from tools.krw_flow_evidence import (
     IDENTIFIER, FlowChange, FlowReconciliation, apply_event_bindings, change_rows, event_bindings, needs_reconciliation,
     pair, read_rows, reconcile_rows, reconciliation_interval, reconciliation_overlap, selected_runs,
@@ -149,17 +150,16 @@ def _publish_status(output, identity, status):
         "failed": "KRW flow report regeneration failed. Run the operator retry command. Performance: N/A.",
     }[status]
     summary = {
+        "data_source": "broker_krw", "valuation_currency": "KRW",
         "operator_report": identity, "generation_status": status, "report_status": status,
+        "report_returns_available": False,
         "returns_validated": False, "returns_computable": False,
         "cumulative_return_pct": None, "error": message,
     }
     with TemporaryDirectory(prefix=".krw-flow-", dir=output) as temp:
         staged = Path(temp) / "bundle"
         staged.mkdir()
-        (staged / "index.html").write_text(
-            f'<!doctype html><meta charset="utf-8"><title>KRW flow report</title><p>{message}</p>',
-            encoding="utf-8",
-        )
+        write_unavailable_dashboard(staged, summary)
         (staged / "performance_summary.json").write_bytes(encode_json(summary))
         publish_report(staged, output, identity=identity, latest=True, history=False, durable=True)
 

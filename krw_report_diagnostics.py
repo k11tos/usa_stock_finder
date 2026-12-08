@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 from config import EnvironmentConfig
-from krw_report_runner import CURRENT, ReportOutcome
+from krw_report_runner import CURRENT, AVAILABLE_KRW_REPORT_STATES, ReportOutcome
 from performance_report_runner import _env_bool
 from telegram_utils import send_private_telegram_message
 from tools.reviewed_csv import read_locked, replace_csv, writer_lock
@@ -24,9 +24,13 @@ MAX_STATE_BYTES = 128 * 1024
 SEND_TIMEOUT = 8
 PUBLICATION_TARGETS = {"root", "latest", "history"}
 PUBLICATION_ISSUES = {"publication_mismatch", "publication_failed"}
+OPERATIONAL_ISSUES = PUBLICATION_ISSUES | {
+    "snapshot_missing", "snapshot_stale", "collector_failed", "inputs_changed",
+    "generation_failed", "benchmark_unavailable",
+}
 ACTIONS = {
-    "flow_missing": ("외부 현금흐름 검토 범위 누락", "기존 검토 범위 이후 누락 구간만 외부흐름 배치 CLI로 확인·계획하세요."),
-    "flow_pending": ("외부 현금흐름 검토 미완료", "미완료 구간의 증빙만 외부흐름 배치 CLI로 검토하세요."),
+    "flow_missing": ("외부 현금흐름 원장 또는 검토 범위 누락", "해당 구간의 원장 상태와 누락된 증빙을 확인하세요."),
+    "flow_pending": ("외부 현금흐름 검토 미완료", "외부 입출금 관리에서 미완료 구간의 증빙을 검토하세요."),
     "flow_timing": ("장중 또는 시점 불명 현금흐름", "경계 평가와 흐름 시점을 대사하세요. 불명확하면 N/A를 유지하세요."),
     "calendar_gap": ("수집 일정 검토 범위 누락", "캘린더 CLI로 해당 KST 날짜의 검토된 일정을 확인하세요."),
     "calendar_conflict": ("수집 일정과 관측 충돌", "휴무 예외와 해당 KST 관측을 대사하세요."),
@@ -90,7 +94,11 @@ def _publication_matches(result: ReportOutcome) -> bool:
                 with (folders[target] / "performance_summary.json").open(encoding="utf-8") as stream:
                     summary = json.load(stream)
                 if (summary["scheduled_report"] != result.identity
-                        or summary["returns_validated"] is not (result.validation == "validated")):
+                        or summary["returns_validated"] is not (result.validation == "validated")
+                        or any(summary.get(key) != result.summary.get(key) for key in (
+                            "returns_computable", "flow_policy", "computable_flow_ranges", "report_status",
+                            "benchmark_status",
+                        ))):
                     return False
     except BlockingIOError:
         raise
@@ -135,11 +143,13 @@ def _report_observation(result, collection):
         if not result.evidence_issues:
             issues.append(Episode("twr_unavailable"))
     benchmark_status = result.summary.get("benchmark_status", {}) if checked else {}
-    verified = checked and published and result.validation == "validated" and collection != "failed"
+    current_published = checked and published and collection != "failed"
+    verified = current_published and result.validation == "validated"
+    operational_ready = current_published and result.validation in AVAILABLE_KRW_REPORT_STATES
     benchmark_checked = bool(benchmark_status) and all(status == "available" for status in benchmark_status.values())
-    if checked and result.validation == "validated" and "unavailable" in benchmark_status.values():
+    if checked and result.validation in AVAILABLE_KRW_REPORT_STATES and "unavailable" in benchmark_status.values():
         issues.append(Episode("benchmark_unavailable"))
-    return issues, published, verified, benchmark_checked
+    return issues, published, verified, operational_ready, benchmark_checked
 
 
 def _parse_date(value):
@@ -208,7 +218,25 @@ def _persist(path, previous, run, episodes):
             Path(staged.name).unlink(missing_ok=True)
 
 
-def _reconcile(previous, current, verified, benchmark_checked, targets):
+def _retired_by_policy(episode, ranges):
+    """A missing-flow episode is obsolete only with coverage and actual assumption use."""
+    if episode.code != "flow_missing" or episode.start is None:
+        return False
+    cursor = episode.start
+    assumed = False
+    for evidence, start, end in ranges:
+        if end <= cursor:
+            continue
+        if start > cursor:
+            break
+        assumed |= evidence == "assumed"
+        cursor = end
+        if cursor >= episode.end:
+            return assumed
+    return False
+
+
+def _reconcile(previous, current, verified, benchmark_checked, targets, *, operational_ready=False, flow_ranges=()):
     active = []
     for observed in current:
         overlaps = [ep for ep in previous if ep.overlaps(observed)]
@@ -217,9 +245,10 @@ def _reconcile(previous, current, verified, benchmark_checked, targets):
         active.append(replace(observed, targets=all_targets, delivery="sent" if already_sent else "pending"))
     notices = [ep for ep in active if ep.delivery == "pending"]
     for old in previous:
-        if any(old.overlaps(ep) for ep in current):
+        if any(old.overlaps(ep) for ep in current) or _retired_by_policy(old, flow_ranges):
             continue
-        if (not verified or not set(old.targets).issubset(targets)
+        recovered = verified or (operational_ready and old.code in OPERATIONAL_ISSUES)
+        if (not recovered or not set(old.targets).issubset(targets)
                 or (old.code == "benchmark_unavailable" and not benchmark_checked)):
             active.append(old)
         elif old.delivery != "pending":
@@ -245,7 +274,10 @@ def _message(result, notices, published):
     if not published:
         status = "현재 게시 미확인 (이전 latest가 남아 있을 수 있음)"
     else:
-        status = "포트폴리오 TWR 검증 완료" if result.validation == "validated" else "진단 보고서 (TWR N/A)"
+        status = {
+            "validated": "포트폴리오 TWR 검증 완료",
+            "computed_under_assumptions": "포트폴리오 TWR 계산 완료 (운영자 입출금 가정 적용)",
+        }.get(result.validation, "진단 보고서 (TWR N/A)")
         if not result.latest_published:
             status += " (루트 게시 확인)"
     lines = [f"KRW 성과 보고 운영 진단 | {report_day} KST", f"보고 상태: {status}"]
@@ -300,8 +332,13 @@ def notify_krw_report(result: ReportOutcome, collection: str, *, path: Path = ST
             last_run, previous, info = _read_state(path)
             if run < last_run:
                 return
-            issues, published, verified, benchmark_checked = _report_observation(result, collection)
-            active, notices = _reconcile(previous, issues, verified, benchmark_checked, result.publication_targets)
+            issues, published, verified, operational_ready, benchmark_checked = _report_observation(result, collection)
+            flow_ranges = ()
+            if (published and result.generation == "generated" and result.identity["freshness"] in CURRENT
+                    and collection != "failed"):
+                flow_ranges = result.summary.get("computable_flow_ranges", ())
+            active, notices = _reconcile(previous, issues, verified, benchmark_checked, result.publication_targets,
+                                         operational_ready=operational_ready, flow_ranges=flow_ranges)
             if run != last_run or active != previous:
                 _persist(path, info, run, active)
             if notices and _send(_message(result, notices, published)):
