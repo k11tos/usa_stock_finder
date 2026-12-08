@@ -45,6 +45,16 @@ def writer_lock(path, label, *, blocking=True, private=False, timeout=None):
 
 
 @contextmanager
+def reader_lock(path, label, *, timeout=None):
+    """Share an existing writer sidecar through a read-only mount."""
+    lock_path = path.with_name(path.name + ".lock")
+    with read_locked(lock_path, label, max_bytes=0, timeout=timeout) as (_, info):
+        if info.st_mode & 0o022:
+            raise ValueError(f"{label} sidecar must be privately writable.")
+        yield
+
+
+@contextmanager
 def read_locked(path, label, *, optional=False, max_bytes=None, blocking=True, timeout=None):
     try:
         descriptor = os.open(path, os.O_RDONLY | READ_FLAGS)

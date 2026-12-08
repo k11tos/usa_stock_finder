@@ -22,7 +22,7 @@ from tools.krw_flow_journal import FlowJournal, digest, encode_json, journal_pat
 from tools.krw_twr import OperatorFlowPolicy, load_external_flow_ledger, load_observation_calendar
 from tools.performance_report import DEFAULT_BENCHMARKS, KrwReportInputs, build_report
 from tools.report_publication import publish_report
-from tools.reviewed_csv import LOCK_TIMEOUT, read_locked, validated_copy, writer_lock
+from tools.reviewed_csv import LOCK_TIMEOUT, read_locked, reader_lock, validated_copy, writer_lock
 
 
 @dataclass(frozen=True)
@@ -151,10 +151,11 @@ def _build_bundle(staged, inputs, identity):
 class FlowRegister:
     """Shared CRUD and offline regeneration API for authorized local callers."""
 
-    def __init__(self, paths: RegisterPaths, policy: OperatorFlowPolicy):
+    def __init__(self, paths: RegisterPaths, policy: OperatorFlowPolicy, *, read_only_calendar=False):
         paths.validate()
         self.paths = paths
         self.policy = policy
+        self.calendar_lock = reader_lock if read_only_calendar else writer_lock
 
     @property
     def _binding(self):
@@ -164,14 +165,15 @@ class FlowRegister:
         }
 
     @contextmanager
-    def _locked_inputs(self, *, recover=False):
+    def _locked_inputs(self, *, recover=False, read_only=False):
         paths = self.paths
         # Same order as scheduled reporting and the reviewed batch writer.
         with ExitStack() as locks:
             snapshots, _ = locks.enter_context(
                 read_locked(paths.snapshots, "Snapshot", optional=True, timeout=LOCK_TIMEOUT))
-            locks.enter_context(writer_lock(paths.calendar, "Calendar", timeout=LOCK_TIMEOUT))
-            locks.enter_context(writer_lock(paths.ledger, "Ledger", timeout=LOCK_TIMEOUT))
+            locks.enter_context(self.calendar_lock(paths.calendar, "Calendar", timeout=LOCK_TIMEOUT))
+            ledger_lock = reader_lock if read_only else writer_lock
+            locks.enter_context(ledger_lock(paths.ledger, "Ledger", timeout=LOCK_TIMEOUT))
             calendar, _ = _read_input(paths.calendar, "Calendar")
             ledger, previous = _read_input(paths.ledger, "Ledger")
             if previous is not None and stat.S_IMODE(previous.st_mode) & ~0o640:
@@ -241,25 +243,40 @@ class FlowRegister:
             plan["reviewed_event_ids"] = list(change.event_ids)
         return proposed, plan
 
-    def preview(self, change: FlowChange | FlowReconciliation):
+    def preview(self, change: FlowChange | FlowReconciliation, *, expected_input_revision=None,
+                require_selected=False):
         """Validate a proposed mutation or reconciliation and return its confirmation plan."""
         with self._locked_inputs() as (inputs, _, __):
-            return self._plan(inputs, change)[1]
+            if (expected_input_revision is not None
+                    and expected_input_revision != _input_revision(inputs, self.paths, self.policy)):
+                raise ValueError("Stale form. Reload current evidence and preview the change again.")
+            plan = self._plan(inputs, change)[1]
+            if require_selected and plan["selected_runs"] is None:
+                raise ValueError("Choose the exact current selected opening and closing observations.")
+            return plan
 
-    def list(self):
-        with self._locked_inputs() as (inputs, _, __):
+    def list(self, *, include_intervals=False, read_only=False):
+        with self._locked_inputs(read_only=read_only) as (inputs, _, __):
             report_inputs = _report_inputs(inputs, self.policy)
             if inputs.ledger is not None and report_inputs.ledger.warnings:
                 raise ValueError("Current ledger is invalid.")
             rows = read_rows(inputs.ledger)
             selected = selected_runs(report_inputs.observations)
             statuses = _event_status(rows, selected, report_inputs.calendar, event_bindings(inputs.entries))
-            return {
+            result = {
                 "initialized": inputs.ledger is not None, "revision": inputs.revision,
                 "report": self._status(inputs),
                 "records": [{**row, "interval_status": statuses[key], "selected_runs": selected.get(pair(row))}
                             for key, row in rows.items()],
             }
+            if include_intervals:
+                result["input_revision"] = _input_revision(inputs, self.paths, self.policy)
+                result["intervals"] = [
+                    {"start": start.isoformat(), "end": end.isoformat(), "runs": runs,
+                     "calendar_covered": not report_inputs.calendar.interval_reason(start, end)}
+                    for (start, end), runs in selected.items()
+                ]
+            return result
 
     def _status(self, inputs):
         reports = []
