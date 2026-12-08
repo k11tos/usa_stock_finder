@@ -1,12 +1,14 @@
 """Offline workflow from reviewed calendar and evidence through KRW publication."""
 
 import json
+import shutil
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import pandas as pd
 import pytest
 
 import broker_equity_snapshot_runner
@@ -14,9 +16,16 @@ import krw_report_diagnostics as diagnostics
 import krw_report_runner as runner
 import main
 from tests.test_broker_equity_report import record, write_records
+from tests.test_krw_flow_register import apply, summary
+from tests.test_krw_flow_web import serve_register
+from tests.test_krw_twr import snapshot, stamp, write_csv, write_test_calendar
+from tools import krw_benchmarks, krw_flow_journal
 from tools import update_krw_external_flows as flows
 from tools import update_krw_observation_calendar as calendar
-from tools.broker_equity import KST
+from tools.broker_equity import HEADERS, KST
+from tools.krw_flow_evidence import FlowChange
+from tools.krw_flow_register import FlowRegister, RegisterPaths
+from tools.krw_twr import OperatorFlowPolicy
 
 FRIDAY = "2026-01-16"
 MONDAY = "2026-01-19"
@@ -69,6 +78,8 @@ def assert_publication(status):
         assert summary["scheduled_report"]["fetched_at_kst"] == status["fetched_at_kst"]
         assert report_id in (destination / "index.html").read_text(encoding="utf-8")
         assert summary["returns_validated"] is (status["validation"] == "validated")
+        if status["validation"] == "computed_under_assumptions":
+            assert summary["returns_computable"] is True
         if status["validation"] == "diagnostic":
             assert summary["cumulative_return_pct"] is None
     return summary
@@ -151,3 +162,132 @@ def test_reviewed_krw_rollout_workflow(workflow, capsys):
     assert workflow.await_count == 3
     assert "복구 확인 [flow_missing]" in workflow.await_args.args[2]
     assert archive.read_bytes() == archived_bytes
+
+
+class CutoverClock(datetime):
+    """Wall time after the synthetic Monday collection."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 1, 5, 20, tzinfo=KST).astimezone(tz)
+
+
+def assert_operator_report(register, expected):
+    report = summary(register)
+    identity = report["operator_report"]
+    assert report["generation_status"] == "published"
+    if expected is None:
+        assert report["cumulative_return_pct"] is None
+    else:
+        assert report["cumulative_return_pct"] == pytest.approx(expected)
+    assert report["cumulative_return_IWM_pct"] is None
+    assert identity["ledger_revision"] == register.list()["revision"]
+    assert identity["report_id"] in (register.paths.output / "latest/index.html").read_text(encoding="utf-8")
+    return identity
+
+
+def exercise_web_changes(web, register):
+    form = web.preview(interval=f"{stamp(2)}|{stamp(5)}", amount_krw="11", effective_at=stamp(5)[:19])
+    assert web.request("/", auth=None)[0] == 401
+    assert web.request("/preview", {**form, "csrf": "invalid"})[0] == 403
+    confirmed = web.confirm(form)
+    assert web.request("/apply", confirmed)[0] == 200
+    added = assert_operator_report(register, 21)
+    assert "이미 저장된 요청" in web.request("/apply", confirmed)[2]
+    assert assert_operator_report(register, 21) == added
+
+    edit = {**form, **web.fields("/edit?id=deposit-1"), "amount_krw": "22"}
+    assert web.request("/apply", web.confirm(edit))[0] == 200
+    edited = assert_operator_report(register, 10)
+    assert edited["evidence_revision"] != added["evidence_revision"]
+
+    pending = {**form, **web.fields("/edit?id=deposit-1"), "timing": "intraday",
+               "effective_at": "2026-01-05T15:00:00", "boundary_order": ""}
+    assert web.request("/apply", web.confirm(pending))[0] == 200
+    assert_operator_report(register, None)
+    fixed = {**form, **web.fields("/edit?id=deposit-1"), "amount_krw": "22"}
+    assert web.request("/apply", web.confirm(fixed))[0] == 200
+    assert_operator_report(register, 10)
+
+    deletion = web.confirm({**web.fields("/delete?id=deposit-1"), "correction_reason": "Synthetic removal"})
+    assert web.request("/apply", {**deletion, "confirmed": ""})[0] == 403
+    assert web.request("/apply", deletion)[0] == 200
+    assert summary(register)["interval_return_counts"]["assumed_zero"] == 1
+    return assert_operator_report(register, 32)
+
+
+def test_operator_rollout_through_scheduled_publication_and_web(workflow, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(runner, "datetime", CutoverClock)
+    live = Path("data/live")
+    live.mkdir(parents=True)
+    paths = RegisterPaths(live / "broker_equity_snapshots.csv", live / "krw_observation_calendar.csv",
+                          live / "krw_external_flows.csv", Path("reports"))
+    rows = [snapshot(day, equity, run_id=f"202601{day:02d}_160000")
+            for day, equity in [(1, 100), (2, 110), (5, 132)]]
+    write_csv(paths.snapshots, HEADERS, rows[:2])
+    write_test_calendar(paths.calendar, {1, 2, 5})
+    assert scheduled("2026-01-02").validation == "diagnostic"
+
+    policy = OperatorFlowPolicy(rows[1]["run_id"], stamp(2))
+    register = FlowRegister(paths, policy)
+    assert apply(register, FlowChange("initialize", "initialize-1"))["report"]["generation_status"] == "published"
+    assert register.list()["initialized"]
+    apply_review(capsys, "--snapshots", str(paths.snapshots), "--ledger", str(paths.ledger),
+                 "--calendar", str(paths.calendar), "--start", "2026-01-01", "--end", "2026-01-02")
+    historical = scheduled("2026-01-02")
+    assert historical.validation == "validated"
+    assert historical.summary["cumulative_return_pct"] == pytest.approx(10)
+    assert "evidence_revision" not in historical.identity
+    reviewed_bytes = paths.ledger.read_bytes()
+    reviewed_records = register.list()["records"]
+
+    write_csv(paths.snapshots, HEADERS, rows)
+    before_cutover = scheduled("2026-01-05")
+    assert before_cutover.validation == "diagnostic"
+    diagnostics.notify_krw_report(before_cutover, "new")
+    workflow.assert_awaited_once()
+    assert "[flow_missing]" in workflow.await_args.args[2]
+    workflow.reset_mock()
+
+    monkeypatch.setenv("PERFORMANCE_REPORT_KRW_FLOW_POLICY", "operator_managed_v1")
+    monkeypatch.setenv("KRW_FLOW_CUTOVER_RUN", policy.effective_from_run_id)
+    monkeypatch.setenv("KRW_FLOW_CUTOVER_KST", policy.effective_from_kst)
+    dates = pd.to_datetime(["2025-12-31", "2026-01-01", "2026-01-02"])
+    fetch = Mock(side_effect=lambda symbol, *_: pd.Series(
+        [1000, 1000, 1000] if symbol == "KRW=X" else [100, 105, 110], index=dates))
+    monkeypatch.setattr(krw_benchmarks, "fetch_series", fetch)
+    fresh = runner.run_krw_report(rows[-1]["run_id"], "2026-01-05", collection="new", benchmarks=["IWM", "SPY"],
+                                  history=True, latest=True, diagnostics=True)
+    current = assert_publication(fresh.status())
+    assert fresh.publication == "published" and fresh.validation == "computed_under_assumptions"
+    assert current["interval_return_counts"]["verified_zero"] == 1
+    assert current["interval_return_counts"]["assumed_zero"] == 1
+    assert current["cumulative_return_pct"] == pytest.approx(32)
+    assert current["excess_return_vs_IWM"] == pytest.approx(22)
+    assert fresh.identity["ledger_revision"] == register.list()["revision"]
+    assert register.list()["report"]["report_id"] == fresh.identity["report_id"]
+    diagnostics.notify_krw_report(fresh, "new")
+    workflow.assert_not_awaited()
+    assert fetch.call_count == 3
+    fetch.reset_mock()
+
+    with serve_register(register, monkeypatch) as web:
+        assert "보고서 생성 완료" in web.request("/")[2]
+        final = exercise_web_changes(web, register)
+    assert paths.ledger.read_bytes() == reviewed_bytes
+
+    # Quiesced restore in the same operator namespace, where the journal binding is valid.
+    backup = tmp_path / "backup"
+    shutil.copytree(live, backup)
+    live.rename(tmp_path / "retained")
+    shutil.copytree(backup, live)
+    reopened = FlowRegister(paths, policy)
+    assert reopened.list()["report"]["report_id"] == final["report_id"]
+    assert reopened.list()["records"] == reviewed_records
+    journal = krw_flow_journal.FlowJournal(paths.ledger)
+    assert len(journal.entries()) == 6
+    assert journal.entries()[-1]["after_sha256"] == krw_flow_journal.digest(reviewed_bytes)
+    archive = paths.output / "history" / fresh.identity["report_id"] / "performance_summary.json"
+    assert json.loads(archive.read_bytes()) == current
+    workflow.assert_not_awaited()
+    fetch.assert_not_called()

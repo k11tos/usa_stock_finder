@@ -34,7 +34,7 @@ to the same selected run ID and exact KST fetch timestamp configured for
 [private flow management](krw_flow_management_web.md). Keep this policy off in
 production until the separately approved rollout. An invalid configuration
 produces a generation diagnostic. An absent or superseded anchor cannot
-extend assumption coverage. The dashboard links to the management UI when
+extend assumption coverage. Scheduled operator-policy bundles include ledger and evidence revisions in their identity. The management service compares these against current evidence across its separate mount namespace. The dashboard links to the management UI when
 `KRW_FLOW_ORIGIN` contains its private HTTPS origin.
 
 A fresh scheduled report can use operator-managed TWR for excess returns when
@@ -221,3 +221,5 @@ exits, including failures before the daily message or collection, can
 bypass diagnostics. Monitor those in the scheduler and existing
 operational logs. Diagnostics do not provide a heartbeat for missed
 launches or early exits.
+
+For the operator-managed policy rollout, follow the [Step 6 runbook](krw_operator_rollout.md).

@@ -39,6 +39,16 @@ def encode_json(value) -> bytes:
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
 
 
+def ledger_revision(content, entries):
+    """Identify the canonical CSV and committed audit sequence."""
+    return digest(encode_json([len(entries), digest(content)]))
+
+
+def evidence_revision(snapshots, calendar, revision, policy, bindings):
+    """Correlate evidence across containers with different mount destinations."""
+    return digest(encode_json([digest(snapshots or b""), digest(calendar or b""), revision, policy, bindings]))
+
+
 class FlowJournal:
     """Serialize recovery and audit access under the stable ledger sidecar lock."""
 

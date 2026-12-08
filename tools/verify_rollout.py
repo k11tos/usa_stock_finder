@@ -3,7 +3,10 @@
 import argparse
 import json
 import posixpath
+import re
 import sys
+from datetime import datetime
+from urllib.parse import urlsplit
 
 DEFAULTS = {
     "PERFORMANCE_KRW_SNAPSHOT_ENABLED": "false",
@@ -25,6 +28,8 @@ STATE_DIRECTORIES = ("/py_app/data", "/py_app/outputs", "/py_app/portfolio", "/p
 POST_COLLECTION = "PERFORMANCE_REPORT_KRW_POST_COLLECTION"
 DIAGNOSTICS = "PERFORMANCE_REPORT_KRW_DIAGNOSTICS_ENABLED"
 ROLLOUT_ENV = {POST_COLLECTION, DIAGNOSTICS, "MPLCONFIGDIR"}
+FLOW_POLICY = "PERFORMANCE_REPORT_KRW_FLOW_POLICY"
+OPERATOR_ENV = {FLOW_POLICY, "KRW_FLOW_CUTOVER_RUN", "KRW_FLOW_CUTOVER_KST", "KRW_FLOW_ORIGIN"}
 TRUE = {"1", "true", "yes", "on"}
 BOOLEAN_FLAGS = {name for name in DEFAULTS if name.endswith(("_ENABLED", "_HISTORY", "_PUBLISH_LATEST"))}
 BOOLEAN_FLAGS.add(POST_COLLECTION)
@@ -113,6 +118,34 @@ def review_live_flags(flags, errors):
         errors.append("Already-live rollout requires KRW source, collection, generation and latest publication.")
 
 
+def review_operator_policy(env, flags, errors):
+    """Check the approved configuration form without disclosing private identity or origin."""
+    if env.get(FLOW_POLICY) != "operator_managed_v1" or not all(
+        enabled(flags, name) for name in (POST_COLLECTION, DIAGNOSTICS)
+    ):
+        errors.append("Operator rollout requires operator_managed_v1, post-collection reporting and diagnostics.")
+    try:
+        timestamp = env.get("KRW_FLOW_CUTOVER_KST", "")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?\+09:00", timestamp):
+            raise ValueError
+        observed = datetime.fromisoformat(timestamp)
+        run = env.get("KRW_FLOW_CUTOVER_RUN", "")
+        started = datetime.strptime(run, "%Y%m%d_%H%M%S").replace(tzinfo=observed.tzinfo)
+        if started.strftime("%Y%m%d_%H%M%S") != run or started.date() != observed.date() or started > observed:
+            raise ValueError
+    except ValueError:
+        errors.append("Set the selected cutover run ID and exact KST fetch timestamp.")
+    try:
+        value = env.get("KRW_FLOW_ORIGIN", "")
+        origin = urlsplit(value)
+        _ = origin.port  # Reject malformed ports.
+        if (not origin.hostname or origin.username is not None or not origin.netloc.isascii()
+                or any(char.isspace() for char in origin.netloc) or value != f"https://{origin.netloc}"):
+            raise ValueError
+    except ValueError:
+        errors.append("Set the exact private HTTPS management origin.")
+
+
 def review_container(container: dict, *, already_live: bool = False) -> tuple[dict, list[str]]:
     """Return only non-secret rollout facts and fail-closed persistence checks."""
     errors = []
@@ -184,7 +217,7 @@ def review_container(container: dict, *, already_live: bool = False) -> tuple[di
     }, errors
 
 
-def compare_recreation(before: dict, after: dict, image_id: str) -> list[str]:
+def compare_recreation(before: dict, after: dict, image_id: str, *, operator_managed=False) -> list[str]:
     """Check immutable image, runtime equivalence and zero execution."""
     errors = []
     state = after["State"]
@@ -195,8 +228,9 @@ def compare_recreation(before: dict, after: dict, image_id: str) -> list[str]:
     if after["Image"] != image_id:
         errors.append("Recreated container does not use the expected local image ID.")
     old_env, new_env = (effective_env(item) for item in (before, after))
-    if any(old_env.get(key) != new_env.get(key) for key in (old_env.keys() | new_env.keys()) - ROLLOUT_ENV):
-        errors.append("Effective environment changed outside the three reviewed Stage F settings.")
+    allowed = OPERATOR_ENV if operator_managed else ROLLOUT_ENV
+    if any(old_env.get(key) != new_env.get(key) for key in (old_env.keys() | new_env.keys()) - allowed):
+        errors.append("Effective environment changed outside the reviewed rollout settings.")
     for field in ("Entrypoint", "Cmd", "WorkingDir", "User", "Healthcheck"):
         if before["Config"].get(field) != after["Config"].get(field):
             errors.append(f"Container configuration changed: {field}.")
@@ -225,18 +259,23 @@ def main(argv=None) -> int:
     """Consume Docker inspect JSON without exposing its credential fields."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--already-live", action="store_true", help="Apply Stage F KRW readiness checks")
+    parser.add_argument("--operator-managed", action="store_true", help="Verify the Step 6 operator policy")
     parser.add_argument("--before", help="Private Docker inspect JSON from before recreation")
     parser.add_argument("--image-id", help="Expected full local image ID after recreation")
     args = parser.parse_args(argv)
     if bool(args.before) != bool(args.image_id) or (args.before and not args.already_live):
         parser.error("--before and --image-id require each other and --already-live")
+    if args.operator_managed and not args.already_live:
+        parser.error("--operator-managed requires --already-live")
     try:
         current = single_container(json.load(sys.stdin))
         facts, errors = review_container(current, already_live=args.already_live)
+        if args.operator_managed:
+            review_operator_policy(effective_env(current), facts["flags"], errors)
         if args.before:
             with open(args.before, encoding="utf-8") as handle:
                 previous = single_container(json.load(handle))
-            errors.extend(compare_recreation(previous, current, args.image_id))
+            errors.extend(compare_recreation(previous, current, args.image_id, operator_managed=args.operator_managed))
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         print("Invalid or unreadable Docker inspect input", file=sys.stderr)
         return 1
