@@ -12,6 +12,8 @@ The [standalone Compose example](examples/krw-flow-management.compose.yaml) runs
 
 At the reverse proxy, preserve the original Host, Origin, and Authorization headers. Use a TLS certificate trusted by the operator's browser. This example uses a reserved name and a documentation-only IP. Set the origin in Compose to the exact private HTTPS origin and substitute the approved private interface, names, certificate files and socket path.
 
+On restart, the service reclaims its abandoned socket after checking for a listener. Keep the adjacent `flows.sock.lock` file in the socket directory across restarts so concurrent instances share the same lock inode.
+
 ```nginx
 # In http context:
 limit_req_zone $binary_remote_addr zone=krw_flows:1m rate=4r/s;

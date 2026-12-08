@@ -3,17 +3,21 @@
 import argparse
 import base64
 import csv
+import errno
 import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
 import signal
+import socket
 import socketserver
 import stat
 import threading
 import time
+from contextlib import contextmanager, suppress
 from datetime import date
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -24,6 +28,7 @@ from tools import krw_flow_web_views as views
 from tools.krw_flow_evidence import FlowChange
 from tools.krw_flow_register import FlowRegister, RegisterPaths
 from tools.krw_twr import INBOUND, OUTBOUND, OperatorFlowPolicy
+from tools.reviewed_csv import writer_lock
 
 MAX_BODY = 48 * 1024
 MAX_ACTIVE = 8
@@ -374,6 +379,44 @@ def _stop(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def _unlink_socket(address, expected):
+    if not os.path.samestat(address.lstat(), expected):
+        raise ValueError("The socket path changed.")
+    address.unlink()
+
+
+def _remove_abandoned_socket(address):
+    try:
+        existing = address.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.geteuid():
+        raise ValueError("The existing socket path must be a socket owned by the service user.")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1)
+        try:
+            probe.connect(str(address))
+        except ConnectionRefusedError:
+            _unlink_socket(address, existing)
+            return
+    raise OSError(errno.EADDRINUSE, "The existing socket has a listener.")
+
+
+@contextmanager
+def _service_socket(address, app):
+    # Keep the sidecar inode stable so concurrent starts cannot race socket reclamation.
+    with writer_lock(address, "Service socket", blocking=False, private=True):
+        _remove_abandoned_socket(address)
+        with FlowServer(address, app) as server:
+            bound = address.lstat()
+            try:
+                address.chmod(0o660)
+                yield server
+            finally:
+                with suppress(FileNotFoundError):
+                    _unlink_socket(address, bound)
+
+
 def main(argv=None):
     """Start a single isolated service using an explicit private socket."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -391,12 +434,8 @@ def main(argv=None):
         app = FlowApplication(FlowRegister(paths, policy, read_only_calendar=True),
                               args.origin, args.report_url, _password(args.password_file))
         signal.signal(signal.SIGTERM, _stop)
-        with FlowServer(args.socket, app) as server:
-            try:
-                args.socket.chmod(0o660)
-                server.serve_forever()
-            finally:
-                args.socket.unlink(missing_ok=True)
+        with _service_socket(args.socket, app) as server:
+            server.serve_forever()
     except KeyboardInterrupt:
         return 0
     except (OSError, ValueError) as exc:

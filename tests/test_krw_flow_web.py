@@ -4,6 +4,7 @@
 # pylint: disable=protected-access
 
 import base64
+import errno
 import http.client
 import socket
 from concurrent.futures import ThreadPoolExecutor
@@ -105,7 +106,7 @@ def web(register, monkeypatch):
     # CRUD journeys exceed the production burst budget. Rate limiting has its own test.
     monkeypatch.setattr(krw_flow_web, "BURST", 128)
     with TemporaryDirectory(prefix="krw-web-") as root:
-        with krw_flow_web.FlowServer(Path(root) / "app.sock", app) as server:
+        with krw_flow_web._service_socket(Path(root) / "app.sock", app) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -291,6 +292,57 @@ def test_get_does_not_create_ledger_sidecar(web, register):
     sidecar.unlink()
     assert web.request("/")[0] == 503
     assert not sidecar.exists()
+
+
+def test_socket_restart_recovers_abandoned_path_and_serializes_startup():
+    with TemporaryDirectory(prefix="krw-web-") as root:
+        address = Path(root) / "app.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as abandoned:
+            abandoned.bind(str(address))
+            abandoned.listen()
+        assert address.is_socket()
+
+        with krw_flow_web._service_socket(address, None):
+            inode = address.stat().st_ino
+            with pytest.raises(BlockingIOError), krw_flow_web._service_socket(address, None):
+                pytest.fail("A second instance must not reclaim the socket.")
+            assert address.stat().st_ino == inode
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(str(address))
+        assert not address.exists()
+        lock = address.with_suffix(".sock.lock")
+        lock_inode = lock.stat().st_ino
+        with krw_flow_web._service_socket(address, None):
+            assert address.is_socket()
+            assert lock.stat().st_ino == lock_inode
+
+
+def test_socket_restart_preserves_live_listener_without_sidecar():
+    with TemporaryDirectory(prefix="krw-web-") as root:
+        address = Path(root) / "app.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as running:
+            running.bind(str(address))
+            running.listen()
+            inode = address.stat().st_ino
+            with pytest.raises(OSError) as error, krw_flow_web._service_socket(address, None):
+                pytest.fail("An existing listener must retain its socket.")
+            assert error.value.errno == errno.EADDRINUSE
+            assert address.stat().st_ino == inode
+            connection, _ = running.accept()
+            connection.close()
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_socket_restart_preserves_unexpected_path(tmp_path, symlink):
+    source = tmp_path / "sentinel"
+    source.write_text("preserve", encoding="utf-8")
+    address = tmp_path / "app.sock" if symlink else source
+    if symlink:
+        address.symlink_to(source)
+    with pytest.raises(ValueError, match="socket owned"), krw_flow_web._service_socket(address, None):
+        pytest.fail("Only abandoned sockets can be reclaimed.")
+    assert source.read_text(encoding="utf-8") == "preserve"
+    assert address.is_symlink() == symlink
 
 
 def test_request_limit_and_configuration(web, monkeypatch, tmp_path):
