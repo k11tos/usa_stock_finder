@@ -7,7 +7,9 @@ import base64
 import errno
 import http.client
 import json
+import shutil
 import socket
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from html.parser import HTMLParser
@@ -491,6 +493,53 @@ def test_changed_observation_times_cannot_move_overlapping_event_evidence(web, r
     forged = {**form, "input_revision": revision, "closing_run_id": replacement, "event_ids": "[]"}
     assert web.request("/preview", forged)[0] == 400
     assert register.paths.ledger.read_bytes() == original
+
+
+def test_reconciliation_pages_fit_390px_in_chromium(web, register, tmp_path):
+    browser = shutil.which("chromium") or shutil.which("google-chrome")
+    node = shutil.which("node")
+    root = Path(__file__).resolve().parents[1]
+    if browser is None or node is None or subprocess.run(
+        [node, "-p", "require.resolve('playwright')"], cwd=root, check=False, capture_output=True, timeout=10,
+    ).returncode:
+        pytest.skip("Chromium and Node.js Playwright are required for the layout regression.")
+
+    seed(register, [incomplete(), flow(50, record_id="deposit-" + "long-" * 20), flow(-50)])
+    pages = [web.request("/")[2], web.request("/reconcile?id=coverage-2")[2]]
+    form = web.reconciliation()
+    status, _, preview = web.request("/preview", form)
+    assert status == 200
+    result = web.request("/apply", {**HiddenFields(preview).fields, "confirmed": "yes"})
+    assert result[0] == 200
+    # Render the served HTML and stylesheet with no external browser requests.
+    pages.extend([preview, result[2]])
+    css = krw_flow_web.CSS.read_text(encoding="utf-8")
+    documents = [page.replace('<link rel="stylesheet" href="/style.css">', f"<style>{css}</style>") for page in pages]
+    fixture = tmp_path / "reconciliation-layout.json"
+    fixture.write_text(json.dumps(documents, ensure_ascii=False), encoding="utf-8")
+    script = """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { chromium } = require('playwright');
+
+async function checkLayout() {
+  const browser = await chromium.launch({ executablePath: process.argv[1], args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    for (const documentHtml of JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))) {
+      await page.setContent(documentHtml);
+      const widths = await page.evaluate(() => [document.documentElement.clientWidth,
+                                                document.documentElement.scrollWidth]);
+      assert.deepEqual(widths, [390, 390]);
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+checkLayout().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run([node, "-e", script, browser, str(fixture)], cwd=root, check=True, timeout=45)
 
 
 def test_socket_restart_recovers_abandoned_path_and_serializes_startup():
