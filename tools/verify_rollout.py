@@ -8,6 +8,11 @@ import sys
 from datetime import datetime
 from urllib.parse import urlsplit
 
+if __package__:
+    from .krw_evidence_paths import DEDICATED, ENV_VARS
+else:
+    from krw_evidence_paths import DEDICATED, ENV_VARS
+
 DEFAULTS = {
     "PERFORMANCE_KRW_SNAPSHOT_ENABLED": "false",
     "PERFORMANCE_REPORT_ENABLED": "false",
@@ -73,12 +78,13 @@ def effective_env(container: dict) -> dict:
     return values
 
 
-def require_rollout_mounts(paths, output, mounts, flags, cache, errors):
+def require_rollout_mounts(paths, output, mounts, flags, cache, errors, *, dedicated=False):
     """Require directory mounts for paths that need stable locks and atomic replacement."""
-    paths.extend([LIVE, *(f"{LIVE}/{name}" for name in PRIVATE_FILES),
+    live_files = PRIVATE_FILES[-2:] if dedicated else PRIVATE_FILES
+    paths.extend([LIVE, *(f"{LIVE}/{name}" for name in live_files),
                   "/py_app/logs", "/py_app/logs/log.json", output + "/scheduled-report.lock"])
     live_mount = covering_mount(LIVE, mounts)
-    if any(covering_mount(f"{LIVE}/{name}", mounts) != live_mount for name in PRIVATE_FILES):
+    if any(covering_mount(f"{LIVE}/{name}", mounts) != live_mount for name in live_files):
         errors.append("KRW inputs, sidecars and diagnostic state must share one durable directory mount.")
     if any(within_directory(mount["Destination"], output)
            and normalize_path(mount["Destination"]) != output for mount in mounts):
@@ -146,7 +152,88 @@ def review_operator_policy(env, flags, errors):
         errors.append("Set the exact private HTTPS management origin.")
 
 
-def review_container(container: dict, *, already_live: bool = False) -> tuple[dict, list[str]]:
+def review_layout(env, mounts, output, dedicated, errors):
+    """Require the reviewed paths to share the writable stock data bind."""
+    configured = set(env) & set(ENV_VARS.values())
+    if not dedicated:
+        if configured:
+            errors.append("KRW path overrides require --dedicated-layout review.")
+        return []
+    data_mount = covering_mount("/py_app/data", mounts)
+    if not data_mount or data_mount.get("Destination") != "/py_app/data" or data_mount.get("Type") != "bind":
+        errors.append("Dedicated layout requires the existing stock parent data bind.")
+    paths = []
+    for kind, relative in DEDICATED.items():
+        expected = "/py_app/" + relative.as_posix()
+        if env.get(ENV_VARS[kind]) not in {expected, relative.as_posix()}:
+            errors.append(f"Invalid or missing dedicated layout setting: {ENV_VARS[kind]}.")
+        directory = posixpath.dirname(expected)
+        resources = [directory, expected]
+        if kind != "snapshots":
+            resources.append(expected + ".lock")
+        if kind == "ledger":
+            resources.append(expected + ".operator-v1")
+        if any(within_directory(mount["Destination"], directory) for mount in mounts) or any(
+                covering_mount(resource, mounts) != data_mount for resource in resources):
+            errors.append(f"Dedicated {kind} directory must not be shadowed by a narrower mount.")
+        paths.extend(resources)
+    if within_directory(output, "/py_app/data") or within_directory("/py_app/data", output):
+        errors.append("Dedicated evidence must be outside the served report output.")
+    return paths
+
+
+def _physical_path(path, mounts):
+    mount = covering_mount(path, mounts)
+    if not mount or mount.get("Type") != "bind":
+        raise ValueError("Expected a bind mount")
+    suffix = posixpath.relpath(path, normalize_path(mount["Destination"]))
+    return normalize_path(posixpath.join(mount["Source"], suffix))
+
+
+def review_management(stock, management, output, errors):
+    """Review effective mount topology. Device/inode and access tests remain host gates."""
+    stock_mounts = stock["Mounts"]
+    image_env = {"PATH", "LANG", "GPG_KEY", "PYTHON_VERSION", "PYTHON_SHA256", "MPLCONFIGDIR"}
+    if effective_env(management).keys() - image_env:
+        errors.append("Management has environment entries outside the reviewed image and cache settings.")
+    host = management["HostConfig"]
+    user = management["Config"].get("User", "")
+    if not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", user):
+        errors.append("Management requires numeric non-root UID and GID.")
+    if (host.get("NetworkMode") != "none" or not host.get("ReadonlyRootfs") or host.get("Privileged")
+            or host.get("CapAdd") or "ALL" not in (host.get("CapDrop") or [])
+            or not {"no-new-privileges:true", "no-new-privileges"}.intersection(host.get("SecurityOpt") or [])):
+        errors.append("Management requires isolated non-root runtime settings.")
+    expected = {"/socket": True, "/run/krw-flow-password": False, "/report": True,
+                "/observations": False, "/calendar": False, "/ledger": True}
+    binds = {item["Destination"]: item for item in management["Mounts"]}
+    # Docker can represent the Compose tmpfs separately or in Mounts.
+    tmp = binds.pop("/tmp", None)
+    if (tmp and tmp.get("Type") != "tmpfs") or set(host.get("Tmpfs") or {}) - {"/tmp"}:
+        errors.append("Management /tmp must be tmpfs.")
+    if set(binds) != set(expected) or any(
+            entry.get("Type") != "bind" or entry.get("RW") is not expected.get(path)
+            for path, entry in binds.items()):
+        errors.append("Unexpected management mount targets or access modes.")
+        return
+    expected_sources = {
+        "/" + relative.parent.name: _physical_path("/py_app/" + relative.parent.as_posix(), stock_mounts)
+        for relative in DEDICATED.values()
+    }
+    expected_sources["/report"] = _physical_path(output, stock_mounts)
+    source_paths = {path: normalize_path(item["Source"]) for path, item in binds.items()}
+    if any(source_paths[path] != source for path, source in expected_sources.items()):
+        errors.append("Management and stock must bind the same physical evidence and report directories.")
+    if any(within_directory(left, right) for a, left in source_paths.items()
+           for b, right in source_paths.items() if a != b):
+        errors.append("Management mount sources must be disjoint.")
+    stock_data = _physical_path("/py_app/data", stock_mounts)
+    if any(within_directory(source_paths[path], stock_data) or within_directory(stock_data, source_paths[path])
+           for path in ("/socket", "/run/krw-flow-password", "/report")):
+        errors.append("Management must not mount unrelated stock data via socket, password or report binds.")
+
+
+def review_container(container: dict, *, already_live: bool = False, dedicated=False) -> tuple[dict, list[str]]:
     """Return only non-secret rollout facts and fail-closed persistence checks."""
     errors = []
     config = container["Config"]
@@ -181,8 +268,10 @@ def review_container(container: dict, *, already_live: bool = False) -> tuple[di
     output = normalize_path(posixpath.join("/py_app", flags["PERFORMANCE_REPORT_OUTPUT_DIR"]))
     if within_directory(output, "/py_app/data"):
         errors.append("Report output must be separate from live input data.")
-    paths = ["/py_app/data", "/py_app/data/live/broker_equity_snapshots.csv",
-             "/py_app/data/live/krw_external_flows.csv", output]
+    paths = ["/py_app/data", output]
+    paths.extend(review_layout(env, mounts, output, dedicated, errors))
+    if not dedicated:
+        paths.extend([f"{LIVE}/broker_equity_snapshots.csv", f"{LIVE}/krw_external_flows.csv"])
     cache = env.get("MPLCONFIGDIR")
     if already_live:
         review_live_flags(flags, errors)
@@ -192,7 +281,7 @@ def review_container(container: dict, *, already_live: bool = False) -> tuple[di
             if container.get("HostConfig", {}).get("ReadonlyRootfs"):
                 errors.append("MPLCONFIGDIR needs writable storage with a read-only root filesystem.")
     if already_live or enabled(flags, POST_COLLECTION):
-        require_rollout_mounts(paths, output, mounts, flags, cache, errors)
+        require_rollout_mounts(paths, output, mounts, flags, cache, errors, dedicated=dedicated)
     persistence = {}
     for path in paths:
         mount = covering_mount(path, mounts)
@@ -217,7 +306,8 @@ def review_container(container: dict, *, already_live: bool = False) -> tuple[di
     }, errors
 
 
-def compare_recreation(before: dict, after: dict, image_id: str, *, operator_managed=False) -> list[str]:
+def compare_recreation(before: dict, after: dict, image_id: str, *,
+                       operator_managed=False, layout_only=False) -> list[str]:
     """Check immutable image, runtime equivalence and zero execution."""
     errors = []
     state = after["State"]
@@ -229,6 +319,8 @@ def compare_recreation(before: dict, after: dict, image_id: str, *, operator_man
         errors.append("Recreated container does not use the expected local image ID.")
     old_env, new_env = (effective_env(item) for item in (before, after))
     allowed = OPERATOR_ENV if operator_managed else ROLLOUT_ENV
+    if layout_only:
+        allowed = set(ENV_VARS.values())
     if any(old_env.get(key) != new_env.get(key) for key in (old_env.keys() | new_env.keys()) - allowed):
         errors.append("Effective environment changed outside the reviewed rollout settings.")
     for field in ("Entrypoint", "Cmd", "WorkingDir", "User", "Healthcheck"):
@@ -260,6 +352,9 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--already-live", action="store_true", help="Apply Stage F KRW readiness checks")
     parser.add_argument("--operator-managed", action="store_true", help="Verify the Step 6 operator policy")
+    parser.add_argument("--dedicated-layout", action="store_true",
+                        help="Review the Step 6A evidence layout")
+    parser.add_argument("--management", help="Private inspect JSON from the isolated management rehearsal")
     parser.add_argument("--before", help="Private Docker inspect JSON from before recreation")
     parser.add_argument("--image-id", help="Expected full local image ID after recreation")
     args = parser.parse_args(argv)
@@ -267,15 +362,29 @@ def main(argv=None) -> int:
         parser.error("--before and --image-id require each other and --already-live")
     if args.operator_managed and not args.already_live:
         parser.error("--operator-managed requires --already-live")
+    if args.dedicated_layout and not args.already_live:
+        parser.error("--dedicated-layout requires --already-live")
+    if args.management and not args.dedicated_layout:
+        parser.error("--management requires --dedicated-layout")
     try:
         current = single_container(json.load(sys.stdin))
-        facts, errors = review_container(current, already_live=args.already_live)
+        facts, errors = review_container(current, already_live=args.already_live, dedicated=args.dedicated_layout)
+        policy = effective_env(current).get(FLOW_POLICY, "strict")
+        if args.dedicated_layout and not args.operator_managed and policy != "strict":
+            errors.append("Step 6A layout-only recreation requires strict policy.")
+        if args.management:
+            with open(args.management, encoding="utf-8") as handle:
+                management = single_container(json.load(handle))
+            output = normalize_path(posixpath.join("/py_app", facts["flags"]["PERFORMANCE_REPORT_OUTPUT_DIR"]))
+            review_management(current, management, output, errors)
         if args.operator_managed:
             review_operator_policy(effective_env(current), facts["flags"], errors)
         if args.before:
             with open(args.before, encoding="utf-8") as handle:
                 previous = single_container(json.load(handle))
-            errors.extend(compare_recreation(previous, current, args.image_id, operator_managed=args.operator_managed))
+            errors.extend(compare_recreation(
+                previous, current, args.image_id, operator_managed=args.operator_managed,
+                layout_only=args.dedicated_layout and not args.operator_managed))
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         print("Invalid or unreadable Docker inspect input", file=sys.stderr)
         return 1

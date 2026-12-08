@@ -10,17 +10,18 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from fractions import Fraction
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 if __package__:
-    from .reviewed_csv import lock_shared
+    from .krw_evidence_paths import LEGACY, evidence_path
+    from .reviewed_csv import read_locked
 else:
-    from reviewed_csv import lock_shared
+    from krw_evidence_paths import LEGACY, evidence_path
+    from reviewed_csv import read_locked
 
-BROKER_EQUITY_PATH = Path("data/live/broker_equity_snapshots.csv")
+BROKER_EQUITY_PATH = LEGACY["snapshots"]
 KST = ZoneInfo("Asia/Seoul")
 AMOUNT_FIELDS = [
     "total_asset_krw", "stock_evaluation_krw", "cash_krw", "foreign_cash_krw",
@@ -124,27 +125,26 @@ def _diagnose_dates(daily: pd.DataFrame, start_date: str | None, end_date: str |
 
 
 def load_broker_equity(start_date: str | None = None, end_date: str | None = None,
-                       *, as_of: datetime | None = None) -> BrokerEquityData:
-    """Read only the fixed KRW path; latest means greatest KST fetch timestamp.
+                       *, as_of: datetime | None = None, path=None) -> BrokerEquityData:
+    """Read only the canonical KRW path; latest means greatest KST fetch timestamp.
 
     Exact duplicate run records are selected once. Conflicting records for a run
     ID are all quarantined, including conflicts with invalid rows. Distinct runs
     tied on fetch time use run ID as a deterministic tie-break, with a warning.
     The original CSV is retained even when validation fails.
     """
-    with locked_broker_equity(start_date, end_date, as_of=as_of) as result:
+    with locked_broker_equity(start_date, end_date, as_of=as_of, path=path) as result:
         return result
 
 
 @contextmanager
-def locked_broker_equity(start_date=None, end_date=None, *, as_of=None, timeout=None):
+def locked_broker_equity(start_date=None, end_date=None, *, as_of=None, timeout=None, path=None):
     """Hold snapshot selection stable while readers open calendar and ledger."""
     result = BrokerEquityData(pd.DataFrame(columns=HEADERS), "", [])
     with ExitStack() as stack:
         try:
-            file_obj = stack.enter_context(BROKER_EQUITY_PATH.open("rb"))
-            lock_shared(file_obj, timeout=timeout)
-            content = file_obj.read()
+            snapshot = evidence_path("snapshots", path, fallback=BROKER_EQUITY_PATH)
+            content, _ = stack.enter_context(read_locked(snapshot, "Snapshot", timeout=timeout))
         except FileNotFoundError:
             result.warnings.append("Broker KRW snapshot CSV is missing or empty; no fallback source used.")
         except OSError:

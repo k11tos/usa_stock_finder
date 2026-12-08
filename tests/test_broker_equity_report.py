@@ -5,11 +5,12 @@ import csv
 import fcntl
 import json
 import multiprocessing
+import os
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import MagicMock, mock_open, patch
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
@@ -17,7 +18,7 @@ import pytest
 from live_performance_logger import BROKER_EQUITY_SNAPSHOT_HEADERS, append_broker_equity_snapshot
 from performance_report_runner import run_performance_report_safely
 from telegram_utils import build_performance_summary_message
-from tools import broker_equity, performance_report
+from tools import broker_equity, performance_report, reviewed_csv
 from tools.broker_equity import AMOUNT_FIELDS, EXPECTED_SOURCE, HEADERS, KST, load_broker_equity
 
 AS_OF = datetime(2026, 1, 10, 23, 0, tzinfo=KST)
@@ -148,14 +149,14 @@ def test_first_writer_blocks_reader_until_snapshot_is_flushed(broker_path):
 
 def test_empty_snapshot_is_diagnosed_after_shared_lock(broker_path, monkeypatch):
     broker_path.touch()
-    real_lock = broker_equity.lock_shared
+    real_lock = reviewed_csv.lock_shared
     locked = []
 
     def check_lock(file_obj, **kwargs):
         real_lock(file_obj, **kwargs)
         locked.append(file_obj.name)
 
-    monkeypatch.setattr(broker_equity, "lock_shared", check_lock)
+    monkeypatch.setattr(reviewed_csv, "lock_shared", check_lock)
     result = load_broker_equity(as_of=AS_OF)
     assert len(locked) == 1
     assert result.daily.empty
@@ -219,23 +220,24 @@ def test_valid_snapshot_corrupted_with_invalid_utf8_selects_nothing(broker_path)
 def fail_snapshot_read():
     """Inject failures only at the input boundary, leaving report output usable."""
     def fail(stage, patcher):
-        path = MagicMock(wraps=broker_equity.BROKER_EQUITY_PATH)
         error = OSError("private/account/path and sensitive contents")
         if stage in {"open", "permission", "disappeared"}:
             errors = {"open": error, "permission": PermissionError(str(error)),
                       "disappeared": FileNotFoundError(str(error))}
-            path.open.side_effect = errors[stage]
+            real_open = os.open
+
+            def failing_open(path, *args, **kwargs):
+                if Path(path).name == broker_equity.BROKER_EQUITY_PATH.name:
+                    raise errors[stage]
+                return real_open(path, *args, **kwargs)
+
+            patcher.setattr(os, "open", failing_open)
         elif stage == "lock":
-            patcher.setattr(broker_equity, "lock_shared", MagicMock(side_effect=error))
+            patcher.setattr(reviewed_csv, "lock_shared", MagicMock(side_effect=error))
         elif stage == "read":
-            opener = mock_open(read_data=b"")
-            opener.return_value.read.side_effect = error
-            path.open = opener
-            patcher.setattr(broker_equity, "lock_shared", MagicMock())
+            patcher.setattr(broker_equity, "read_locked", MagicMock(side_effect=error))
         else:
             raise AssertionError("Unknown failure stage")
-        patcher.setattr(broker_equity, "BROKER_EQUITY_PATH", path)
-        return path
     return fail
 
 
@@ -244,7 +246,7 @@ def test_snapshot_filesystem_failure_is_sanitized_and_recovers(broker_path, monk
     write_records(broker_path, [record()])
     original = broker_path.read_bytes()
     with monkeypatch.context() as scoped:
-        path = fail_snapshot_read(stage, scoped)
+        fail_snapshot_read(stage, scoped)
         result = load_broker_equity("2026-01-02", "2026-01-04", as_of=AS_OF)
         assert result.daily.empty
         assert result.original_csv == "" and result.original_csv_bytes is None
@@ -252,9 +254,6 @@ def test_snapshot_filesystem_failure_is_sanitized_and_recovers(broker_path, monk
         assert result.warnings == [f"Broker KRW snapshot CSV is {description}; no fallback source used."]
         assert not any("Missing weekday or requested endpoint observation dates" in warning
                        for warning in result.warnings)
-        if stage == "read":
-            path.open.assert_called_once_with("rb")
-            broker_equity.lock_shared.assert_called_once_with(path.open.return_value, timeout=None)
 
     recovered = load_broker_equity(as_of=AS_OF)
     assert recovered.daily["total_asset_krw"].tolist() == [1000000.0]
@@ -263,9 +262,8 @@ def test_snapshot_filesystem_failure_is_sanitized_and_recovers(broker_path, monk
 
 def test_snapshot_programming_errors_propagate(broker_path, monkeypatch):
     write_records(broker_path, [record()])
-    path = MagicMock(wraps=broker_equity.BROKER_EQUITY_PATH)
-    path.open.side_effect = RuntimeError("programming error")
-    monkeypatch.setattr(broker_equity, "BROKER_EQUITY_PATH", path)
+    failure = MagicMock(side_effect=RuntimeError("programming error"))
+    monkeypatch.setattr(broker_equity, "read_locked", failure)
     with pytest.raises(RuntimeError, match="programming error"):
         load_broker_equity(as_of=AS_OF)
 

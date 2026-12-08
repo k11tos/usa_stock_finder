@@ -17,6 +17,7 @@ from tempfile import NamedTemporaryFile
 
 import pandas as pd
 
+from tools.krw_evidence_paths import is_dedicated, require_configured, resolve_evidence
 from tools.broker_equity import KST, parse_broker_equity
 from tools.krw_flow_journal import require_settled
 from tools.krw_twr import ATTESTATIONS, FLOW_HEADERS, load_external_flow_ledger, load_observation_calendar
@@ -207,14 +208,19 @@ def _build_plan(args, snapshot_bytes, calendar_bytes, original, manifest_bytes):
 def _run(args):
     # All Stage C writers take these in the same order. The collector uses the
     # snapshot inode only. Calendar and ledger writers must use their sidecars.
-    calendar_lock = (writer_lock(args.calendar, "Calendar", timeout=LOCK_TIMEOUT)
+    dedicated_ledger = is_dedicated("ledger", args.ledger)
+    calendar_lock = (writer_lock(args.calendar, "Calendar", timeout=LOCK_TIMEOUT,
+                                 create=not is_dedicated("calendar", args.calendar))
                      if args.apply else nullcontext())
-    ledger_lock = writer_lock(args.ledger, "Ledger", timeout=LOCK_TIMEOUT) if args.apply else nullcontext()
+    ledger_lock = (writer_lock(args.ledger, "Ledger", timeout=LOCK_TIMEOUT, create=not dedicated_ledger)
+                   if args.apply else nullcontext())
     with (read_locked(args.snapshots, "Snapshot", optional=True, timeout=LOCK_TIMEOUT) as (snapshot, _),
           calendar_lock, ledger_lock):
         require_settled(args.ledger)
         with read_locked(args.calendar, "Calendar", optional=True, timeout=LOCK_TIMEOUT) as (calendar, _):
             with read_locked(args.ledger, "Ledger", optional=True, timeout=LOCK_TIMEOUT) as (original, previous):
+                if args.apply and dedicated_ledger and previous is None:
+                    raise ValueError("Restore the provisioned ledger before updating the dedicated layout.")
                 if args.apply and previous and stat.S_IMODE(previous.st_mode) & ~0o640:
                     raise ValueError("Ledger mode must allow access only to its owner and optional group read.")
                 manifest = None
@@ -281,9 +287,9 @@ def _validate_args(args):
 def main(argv=None):
     """Return 0 for success, 1 for invalid input or I/O, 2 for usage, 3 for a blocked plan."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshots", type=Path, required=True, help="Explicit broker snapshot CSV")
-    parser.add_argument("--calendar", type=Path, required=True, help="Explicit reviewed KST observation calendar CSV")
-    parser.add_argument("--ledger", type=Path, required=True, help="Explicit external-flow ledger CSV")
+    parser.add_argument("--snapshots", type=Path, help="Explicit broker snapshot CSV")
+    parser.add_argument("--calendar", type=Path, help="Explicit reviewed KST observation calendar CSV")
+    parser.add_argument("--ledger", type=Path, help="Explicit external-flow ledger CSV")
     parser.add_argument("--start", required=True, help="Exact opening KST observation date")
     parser.add_argument("--end", required=True, help="Exact closing KST observation date")
     evidence = parser.add_mutually_exclusive_group()
@@ -294,7 +300,10 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true", help="Apply the reviewed evidence (default: plan only)")
     parser.add_argument("--plan-id", help="ID from the reviewed evidence plan")
     args = parser.parse_args(argv)
+    require_configured(parser, args, "snapshots", "calendar", "ledger")
     try:
+        paths = resolve_evidence(args.snapshots, args.calendar, args.ledger)
+        args.snapshots, args.calendar, args.ledger = paths.snapshots, paths.calendar, paths.ledger
         _validate_args(args)
         plan = _run(args)
     except (UnicodeError, csv.Error, OverflowError):

@@ -70,9 +70,26 @@ def _sync_bundle(directory):
         sync_directory(root)
 
 
+def _share_bundle(staged, output, owner, history):
+    """When stock publishes as root, give the non-root publisher reclaimable directories."""
+    for name in ("charts", "history") if history else ("charts",):
+        directory = output / name
+        directory.mkdir(exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Shared report directories must be real directories.")
+        if (info.st_uid, info.st_gid) != owner:
+            os.chown(directory, *owner)
+    for root, _, files in os.walk(staged):
+        os.chown(root, *owner)
+        for name in files:
+            os.chown(Path(root) / name, *owner)
+
+
 def publish_report(staged: Path, output: Path, *, identity: dict, latest: bool, history: bool,
-                   durable: bool = False) -> None:
+                   durable: bool = False, shared_owner=None) -> None:
     """Publish a complete bundle per destination under the report writer lock."""
+    # Stage copies belong to the invoking publisher until all of them are prepared.
     if durable:
         _sync_bundle(staged)
     if latest:
@@ -87,9 +104,15 @@ def publish_report(staged: Path, output: Path, *, identity: dict, latest: bool, 
         shutil.copytree(staged, history_stage)
         if durable:
             _sync_bundle(history_stage)
+        if shared_owner is not None:
+            _share_bundle(history_stage, output, shared_owner, history)
         _install_directory(history_stage, history_dir / identity["report_id"])
         if durable:
             sync_directory(history_dir)
+    if shared_owner is not None:
+        _share_bundle(staged, output, shared_owner, history)
+        if latest:
+            _share_bundle(latest_stage, output, shared_owner, history)
     _replace_root(staged, output, identity, durable=durable)
     if latest:
         _install_directory(latest_stage, output / "latest")

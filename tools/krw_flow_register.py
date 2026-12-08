@@ -21,7 +21,8 @@ from tools.krw_flow_evidence import (
     pair, read_rows, reconcile_rows, reconciliation_interval, reconciliation_overlap, selected_runs,
     selection_changed, write_rows,
 )
-from tools.krw_flow_journal import FlowJournal, digest, encode_json, evidence_revision, journal_path, ledger_revision
+from tools.krw_evidence_paths import EvidencePaths
+from tools.krw_flow_journal import FlowJournal, digest, encode_json, evidence_revision, ledger_revision
 from tools.krw_twr import ATTESTATIONS, OperatorFlowPolicy, load_external_flow_ledger, load_observation_calendar
 from tools.performance_report import DEFAULT_BENCHMARKS, KrwReportInputs, build_report
 from tools.report_publication import publish_report
@@ -38,17 +39,7 @@ class RegisterPaths:
     output: Path
 
     def validate(self):
-        inputs = [self.snapshots, self.calendar, self.ledger]
-        sidecars = [path.with_name(path.name + ".lock") for path in (self.calendar, self.ledger)]
-        journal = journal_path(self.ledger).resolve()
-        output = self.output.resolve()
-        resolved = {path.resolve() for path in [*inputs, *sidecars]}
-        if len(resolved) != len(inputs) + len(sidecars):
-            raise ValueError("Snapshot, calendar, ledger and sidecar paths must be distinct.")
-        if any(path.is_relative_to(output) or path.is_relative_to(journal) for path in resolved) or (
-            journal.is_relative_to(output) or output.is_relative_to(journal)
-        ):
-            raise ValueError("Keep inputs, locks and journal separate from served report files.")
+        EvidencePaths(self.snapshots, self.calendar, self.ledger).validate(self.output)
 
 
 @dataclass

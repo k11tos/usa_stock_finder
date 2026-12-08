@@ -349,3 +349,51 @@ def test_operator_rollout_verifier_only_allows_policy_settings(override, error, 
     result = capsys.readouterr().out
     assert error in result
     assert "20261204_200000" not in result and "example.test" not in result
+
+
+def test_dedicated_paths_require_shared_stock_bind_and_narrow_management_mounts():
+    from tools.krw_evidence_paths import DEDICATED, ENV_VARS  # pylint: disable=import-outside-toplevel
+    from tools.verify_rollout import review_management  # pylint: disable=import-outside-toplevel
+
+    container = live_container()
+    for kind, relative in DEDICATED.items():
+        container["Config"]["Env"].append(f"{ENV_VARS[kind]}={relative}")
+    facts, errors = review_container(container, already_live=True, dedicated=True)
+    assert not errors
+    assert len([path for path in facts["persistence"] if "/data/krw/" in path]) == 9
+    _, errors = review_container(container, already_live=True)
+    assert any("--dedicated-layout" in error for error in errors)
+
+    for mount in container["Mounts"]:
+        mount["Source"] = "/persist" + mount["Destination"]
+    data = next(item["Source"] for item in container["Mounts"] if item["Destination"] == "/py_app/data")
+    output = "/py_app/outputs/performance"
+    report = next(item["Source"] for item in container["Mounts"] if item["Destination"] == "/py_app/outputs")
+    management = {
+        "Config": {"User": "23081:23081"},
+        "HostConfig": {"NetworkMode": "none", "ReadonlyRootfs": True,
+                       "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"]},
+        "Mounts": [
+            {"Destination": target, "Source": source, "Type": "bind", "RW": writable}
+            for target, source, writable in (
+                ("/observations", f"{data}/krw/observations", False),
+                ("/calendar", f"{data}/krw/calendar", False),
+                ("/ledger", f"{data}/krw/ledger", True),
+                ("/report", f"{report}/performance", True),
+                ("/run/krw-flow-password", "/private/auth/password", False),
+                ("/socket", "/private/socket", True),
+            )
+        ],
+    }
+    errors = []
+    review_management(container, management, output, errors)
+    assert not errors
+    management["Mounts"][2]["Source"] = data
+    review_management(container, management, output, errors)
+    assert any("same physical" in error for error in errors)
+    container["Mounts"].append(
+        {"Destination": "/py_app/data/krw/calendar/krw_observation_calendar.csv", "Type": "bind", "RW": True,
+         "Source": "/unapproved/calendar.csv"}
+    )
+    _, errors = review_container(container, already_live=True, dedicated=True)
+    assert any("shadowed" in error for error in errors)
