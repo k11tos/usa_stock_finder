@@ -26,7 +26,7 @@ if __package__:
     from .krw_evidence_paths import evidence_path, resolve_evidence
     from .krw_flow_evidence import apply_event_bindings, event_bindings
     from .krw_flow_journal import FlowJournal, require_settled
-    from .reviewed_csv import LOCK_TIMEOUT, writer_lock
+    from .reviewed_csv import LOCK_TIMEOUT, reader_lock, writer_lock
     from .krw_benchmarks import benchmark_quotes, compare_benchmarks
     from .krw_dashboard import write_dashboard
     from .krw_periods import period_windows
@@ -38,7 +38,7 @@ else:  # Support the existing `python tools/performance_report.py` entry point.
     from krw_evidence_paths import evidence_path, resolve_evidence
     from krw_flow_evidence import apply_event_bindings, event_bindings
     from krw_flow_journal import FlowJournal, require_settled
-    from reviewed_csv import LOCK_TIMEOUT, writer_lock
+    from reviewed_csv import LOCK_TIMEOUT, reader_lock, writer_lock
     from krw_benchmarks import benchmark_quotes, compare_benchmarks
     from krw_dashboard import write_dashboard
     from krw_periods import period_windows
@@ -693,12 +693,13 @@ def _direct_evidence(args):
 def _load_krw_report_inputs(args: argparse.Namespace) -> KrwReportInputs:
     paths = _direct_evidence(args)
     calendar, ledger = paths.calendar, paths.ledger
+    evidence_lock = reader_lock if paths.dedicated else writer_lock
     with ExitStack() as locks:
         observations = locks.enter_context(locked_broker_equity(
             args.start_date, args.end_date, timeout=LOCK_TIMEOUT, path=paths.snapshots))
         for path, label in ((calendar, "Calendar"), (ledger, "Ledger")):
             if path.parent.exists():
-                locks.enter_context(writer_lock(path, label, timeout=LOCK_TIMEOUT))
+                locks.enter_context(evidence_lock(path, label, timeout=LOCK_TIMEOUT))
         require_settled(ledger)
         reviewed_ledger = load_external_flow_ledger(ledger)
         apply_event_bindings(observations, reviewed_ledger, event_bindings(FlowJournal(ledger).entries()))

@@ -33,10 +33,13 @@ def lock_shared(handle, *, blocking=True, timeout=None):
 
 
 @contextmanager
-def writer_lock(path, label, *, blocking=True, private=False, timeout=None):
+def writer_lock(path, label, *, blocking=True, private=False, timeout=None, create=True):
     # The sidecar stays at the same inode across CSV replacements.
     lock_path = path.with_name(path.name + ".lock")
-    with os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT | READ_FLAGS, 0o600), "rb") as lock:
+    flags = os.O_RDWR | READ_FLAGS
+    if create:
+        flags |= os.O_CREAT
+    with os.fdopen(os.open(lock_path, flags, 0o600), "rb") as lock:
         info = os.fstat(lock.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & (0o077 if private else 0o022):
             raise ValueError(f"{label} sidecar must be a regular, privately writable file.")

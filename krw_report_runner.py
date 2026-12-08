@@ -309,7 +309,7 @@ def run_krw_report(
             directory = output.stat()
             if directory.st_uid == 0 or (lock.st_uid, lock.st_gid) != (directory.st_uid, directory.st_gid):
                 raise ValueError("Provision the shared report directory and its lock for the management UID/GID.")
-        with writer_lock(report, "Scheduled report", timeout=LOCK_TIMEOUT):
+        with writer_lock(report, "Scheduled report", timeout=LOCK_TIMEOUT, create=not paths.dedicated):
             _generate_and_publish(output, outcome, expected_run, collection, benchmarks, latest, history, paths)
     except Exception as exc:
         outcome.publication = "failed"

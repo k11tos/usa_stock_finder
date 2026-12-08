@@ -74,6 +74,11 @@ def evidence_path(kind, explicit=None, *, fallback=None):
     return path
 
 
+def is_dedicated(kind, path):
+    """Recognize the reviewed tree from stock or an explicit host path."""
+    return path.parts[-3:] == DEDICATED[kind].parts[-3:]
+
+
 @dataclass(frozen=True)
 class EvidencePaths:
     """One snapshot, calendar and ledger, plus their derived resources."""

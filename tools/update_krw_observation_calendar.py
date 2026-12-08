@@ -16,7 +16,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from tools.krw_evidence_paths import evidence_path, lock_path, private_paths, require_configured
+from tools.krw_evidence_paths import evidence_path, is_dedicated, lock_path, private_paths, require_configured
 from tools.broker_equity import KST
 from tools.krw_twr import CALENDAR_HEADERS, load_observation_calendar
 from tools.reviewed_csv import LOCK_TIMEOUT, READ_FLAGS, replace_csv, writer_lock
@@ -182,8 +182,12 @@ def main(argv=None) -> int:
         args.calendar = evidence_path("calendar", args.calendar)
         private_paths([args.calendar, lock_path(args.calendar), args.policy])
         rows = _planned_rows(args.policy, _iso_date(args.start), _iso_date(args.end))
-        lock = writer_lock(args.calendar, "Calendar", timeout=LOCK_TIMEOUT) if args.apply else nullcontext()
+        dedicated = is_dedicated("calendar", args.calendar)
+        lock = (writer_lock(args.calendar, "Calendar", timeout=LOCK_TIMEOUT, create=not dedicated)
+                if args.apply else nullcontext())
         with lock:
+            if args.apply and dedicated and not args.calendar.is_file():
+                raise ValueError("Restore the provisioned calendar before extending the dedicated layout.")
             additions, no_ops, conflicts = _update(args.calendar, rows, args.apply)
     except (OSError, ValueError) as exc:
         if isinstance(exc, OSError):

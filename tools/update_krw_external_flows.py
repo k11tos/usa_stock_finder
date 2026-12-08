@@ -17,7 +17,7 @@ from tempfile import NamedTemporaryFile
 
 import pandas as pd
 
-from tools.krw_evidence_paths import require_configured, resolve_evidence
+from tools.krw_evidence_paths import is_dedicated, require_configured, resolve_evidence
 from tools.broker_equity import KST, parse_broker_equity
 from tools.krw_flow_journal import require_settled
 from tools.krw_twr import ATTESTATIONS, FLOW_HEADERS, load_external_flow_ledger, load_observation_calendar
@@ -208,14 +208,19 @@ def _build_plan(args, snapshot_bytes, calendar_bytes, original, manifest_bytes):
 def _run(args):
     # All Stage C writers take these in the same order. The collector uses the
     # snapshot inode only. Calendar and ledger writers must use their sidecars.
-    calendar_lock = (writer_lock(args.calendar, "Calendar", timeout=LOCK_TIMEOUT)
+    dedicated_ledger = is_dedicated("ledger", args.ledger)
+    calendar_lock = (writer_lock(args.calendar, "Calendar", timeout=LOCK_TIMEOUT,
+                                 create=not is_dedicated("calendar", args.calendar))
                      if args.apply else nullcontext())
-    ledger_lock = writer_lock(args.ledger, "Ledger", timeout=LOCK_TIMEOUT) if args.apply else nullcontext()
+    ledger_lock = (writer_lock(args.ledger, "Ledger", timeout=LOCK_TIMEOUT, create=not dedicated_ledger)
+                   if args.apply else nullcontext())
     with (read_locked(args.snapshots, "Snapshot", optional=True, timeout=LOCK_TIMEOUT) as (snapshot, _),
           calendar_lock, ledger_lock):
         require_settled(args.ledger)
         with read_locked(args.calendar, "Calendar", optional=True, timeout=LOCK_TIMEOUT) as (calendar, _):
             with read_locked(args.ledger, "Ledger", optional=True, timeout=LOCK_TIMEOUT) as (original, previous):
+                if args.apply and dedicated_ledger and previous is None:
+                    raise ValueError("Restore the provisioned ledger before updating the dedicated layout.")
                 if args.apply and previous and stat.S_IMODE(previous.st_mode) & ~0o640:
                     raise ValueError("Ledger mode must allow access only to its owner and optional group read.")
                 manifest = None

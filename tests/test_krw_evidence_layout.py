@@ -156,3 +156,22 @@ def test_configured_collector_appends_to_migrated_inode(layout, capsys, monkeypa
     assert canonical.stat().st_ino == inode and canonical.read_bytes().startswith(legacy)
     assert LEGACY["snapshots"].read_bytes() == legacy
     assert broker_equity.load_broker_equity().daily.iloc[-1]["run_id"] == "run-4"
+
+
+def test_dedicated_batch_writer_does_not_create_missing_sidecar(layout, capsys):
+    from tools import update_krw_external_flows as writer  # pylint: disable=import-outside-toplevel
+
+    assert migration.main(layout) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert migration.main([*layout, "--apply", plan["plan_id"], "--quiesced"]) == 0
+    capsys.readouterr()
+    ledger = DEDICATED["ledger"]
+    original = ledger.read_bytes()
+    lock = ledger.with_suffix(".csv.lock")
+    lock.unlink()
+    args = ["--snapshots", str(DEDICATED["snapshots"]), "--calendar", str(DEDICATED["calendar"]),
+            "--ledger", str(ledger), "--start", "2026-01-02", "--end", "2026-01-03",
+            "--zero", "--reviewed", "--review-ref", "synthetic", "--apply", "--plan-id", "a" * 64]
+    assert writer.main(args) == 1
+    assert "No such file" in capsys.readouterr().err
+    assert not lock.exists() and ledger.read_bytes() == original

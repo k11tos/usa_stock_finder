@@ -3,10 +3,11 @@
 import argparse
 import csv
 import json
+import os
 import sys
 from pathlib import Path
 
-from tools.krw_evidence_paths import require_configured, resolve_evidence
+from tools.krw_evidence_paths import is_dedicated, require_configured, resolve_evidence
 from tools.krw_flow_evidence import BOUNDARY_ORDER, FlowChange, FlowReconciliation
 from tools.krw_flow_register import FlowRegister, RegisterPaths
 from tools.krw_twr import INBOUND, OUTBOUND, OperatorFlowPolicy
@@ -61,6 +62,8 @@ def main(argv=None):
     for name in ("snapshots", "calendar", "ledger"):
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--read-only-calendar", action="store_true",
+                        help="Use the existing calendar sidecar through a read-only directory bind.")
     parser.add_argument("--effective-from-run-id", required=True)
     parser.add_argument("--effective-from-kst", required=True)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -84,9 +87,12 @@ def main(argv=None):
     require_configured(parser, args, "snapshots", "calendar", "ledger")
     try:
         paths = resolve_evidence(args.snapshots, args.calendar, args.ledger, output=args.output)
+        if is_dedicated("ledger", paths.ledger) and os.geteuid() == 0:
+            raise ValueError("Use the non-root service identity and management mount paths for the operator register.")
         register = FlowRegister(
             RegisterPaths(paths.snapshots, paths.calendar, paths.ledger, args.output),
             OperatorFlowPolicy(args.effective_from_run_id, args.effective_from_kst),
+            read_only_calendar=args.read_only_calendar,
         )
         if args.command == "preview" or (args.command == "reconcile" and args.preview):
             result = register.preview(_change(args))

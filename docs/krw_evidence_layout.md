@@ -200,7 +200,11 @@ done
 The root scheduled publisher gives new report bundles to the report
 directory owner so the non-root publisher can reclaim replaced bundles.
 Stock and management use the same lock order (report, snapshot, calendar,
-ledger) and stable locks. On actual binds compare `stat -c '%d:%i %a %u:%g'`
+ledger) and stable locks. Use the non-root service UID and the management
+mount targets for manual register commands and recovery, with
+`--read-only-calendar`. Restore reviewed sidecars under quiescence if
+they go missing. Dedicated stock writers require provisioned sidecars
+and existing evidence before replacing calendar or ledger. On actual binds compare `stat -c '%d:%i %a %u:%g'`
 for the snapshot, calendar and ledger sidecars and report lock in both
 namespaces. Check the existing report lock inode across ownership setup.
 Check access with the actual runtime UIDs after calendar and ledger CSV
