@@ -22,25 +22,27 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # pylint: disable=wrong-import-position,ungrouped-imports
 
 if __package__:
-    from .broker_equity import KST, STALE_AFTER_DAYS, BrokerEquityData, locked_broker_equity
+    from .broker_equity import KST, STALE_AFTER_DAYS, BROKER_EQUITY_PATH, BrokerEquityData, locked_broker_equity
+    from .krw_evidence_paths import evidence_path, resolve_evidence
     from .krw_flow_evidence import apply_event_bindings, event_bindings
     from .krw_flow_journal import FlowJournal, require_settled
     from .reviewed_csv import LOCK_TIMEOUT, writer_lock
     from .krw_benchmarks import benchmark_quotes, compare_benchmarks
     from .krw_dashboard import write_dashboard
     from .krw_periods import period_windows
-    from .krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
+    from .krw_twr import (ASSUMED_FLOW_STATUSES,
                           ExternalFlowLedger, ObservationCalendar, OperatorFlowPolicy, calculate_twr,
                           interval_volatility, load_external_flow_ledger, load_observation_calendar)
 else:  # Support the existing `python tools/performance_report.py` entry point.
-    from broker_equity import KST, STALE_AFTER_DAYS, BrokerEquityData, locked_broker_equity
+    from broker_equity import KST, STALE_AFTER_DAYS, BROKER_EQUITY_PATH, BrokerEquityData, locked_broker_equity
+    from krw_evidence_paths import evidence_path, resolve_evidence
     from krw_flow_evidence import apply_event_bindings, event_bindings
     from krw_flow_journal import FlowJournal, require_settled
     from reviewed_csv import LOCK_TIMEOUT, writer_lock
     from krw_benchmarks import benchmark_quotes, compare_benchmarks
     from krw_dashboard import write_dashboard
     from krw_periods import period_windows
-    from krw_twr import (ASSUMED_FLOW_STATUSES, DEFAULT_OBSERVATION_CALENDAR, DEFAULT_KRW_FLOWS,
+    from krw_twr import (ASSUMED_FLOW_STATUSES,
                          ExternalFlowLedger, ObservationCalendar, OperatorFlowPolicy, calculate_twr,
                          interval_volatility, load_external_flow_ledger, load_observation_calendar)
 
@@ -682,13 +684,18 @@ class KrwReportInputs:
     flow_policy: OperatorFlowPolicy | None = None
 
 
+def _direct_evidence(args):
+    snapshots = evidence_path("snapshots", getattr(args, "krw_snapshots", None), fallback=BROKER_EQUITY_PATH)
+    return resolve_evidence(snapshots, getattr(args, "krw_observation_calendar", None),
+                            getattr(args, "krw_external_flows", None), output=args.output)
+
+
 def _load_krw_report_inputs(args: argparse.Namespace) -> KrwReportInputs:
-    ledger = Path(getattr(args, "krw_external_flows", DEFAULT_KRW_FLOWS))
-    calendar = Path(getattr(args, "krw_observation_calendar", DEFAULT_OBSERVATION_CALENDAR))
-    if calendar.resolve() == ledger.resolve():
-        raise ValueError("Flow ledger and observation calendar require distinct paths.")
+    paths = _direct_evidence(args)
+    calendar, ledger = paths.calendar, paths.ledger
     with ExitStack() as locks:
-        observations = locks.enter_context(locked_broker_equity(args.start_date, args.end_date, timeout=LOCK_TIMEOUT))
+        observations = locks.enter_context(locked_broker_equity(
+            args.start_date, args.end_date, timeout=LOCK_TIMEOUT, path=paths.snapshots))
         for path, label in ((calendar, "Calendar"), (ledger, "Ledger")):
             if path.parent.exists():
                 locks.enter_context(writer_lock(path, label, timeout=LOCK_TIMEOUT))
@@ -825,7 +832,7 @@ def _build_broker_krw_report(args: argparse.Namespace, output_dir: Path) -> bool
     period = f"{summary['start_date'] or 'N/A'} to {summary['end_date'] or 'N/A'} ({len(daily)} actual snapshots)"
     lines = [
         "# Broker KRW TWR and Equity Report", "", "- Data source: broker_krw",
-        "- Input: data/live/broker_equity_snapshots.csv", f"- Period: {period}",
+        f"- Period: {period}",
         f"- Requested period: {args.start_date or 'all available'} to {args.end_date or 'all available'}",
         *(f"- {line}" for line in metric_lines),
         "", "[Observation interval validation and TWR index](twr_curve.csv)",
@@ -929,6 +936,8 @@ def build_report(args: argparse.Namespace) -> bool | None:
     if data_source not in PERFORMANCE_DATA_SOURCES:
         raise ValueError(f"Unsupported performance data source: {data_source}")
     output_dir = Path(args.output)
+    if data_source == "broker_krw" and getattr(args, "krw_inputs", None) is None:
+        _direct_evidence(args)
     output_dir.mkdir(parents=True, exist_ok=True)
     if data_source == "broker_krw":
         if getattr(args, "krw_inputs", None) is not None:
@@ -1154,8 +1163,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-source", choices=PERFORMANCE_DATA_SOURCES, default="legacy_usd")
     parser.add_argument("--trades", default=DEFAULT_TRADES)
     parser.add_argument("--cash-flows", default=DEFAULT_CASH_FLOWS)
-    parser.add_argument("--krw-observation-calendar", default=DEFAULT_OBSERVATION_CALENDAR)
-    parser.add_argument("--krw-external-flows", default=DEFAULT_KRW_FLOWS)
+    parser.add_argument("--krw-snapshots", help="Explicit broker KRW snapshot CSV")
+    parser.add_argument("--krw-observation-calendar")
+    parser.add_argument("--krw-external-flows")
     parser.add_argument("--benchmarks", nargs="+", default=DEFAULT_BENCHMARKS)
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
     parser.add_argument("--start-date")

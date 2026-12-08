@@ -6,11 +6,15 @@ import fcntl
 import json
 import math
 import os
+import stat
 from csv import DictReader, DictWriter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from tools.krw_evidence_paths import ENV_VARS, FILENAMES, evidence_path, resolve_evidence
+from tools.reviewed_csv import READ_FLAGS
 
 KST = ZoneInfo("Asia/Seoul")
 
@@ -70,9 +74,16 @@ def _broker_equity_run_ids(file_obj) -> set[str]:
     return run_ids
 
 
-def broker_equity_snapshot_exists(run_id: str, output_dir: str = "data/live") -> bool:
+def _snapshot_path(output_dir):
+    explicit = None if output_dir is None else Path(output_dir) / FILENAMES["snapshots"]
+    if explicit is None:
+        return resolve_evidence().snapshots
+    return evidence_path("snapshots", explicit)
+
+
+def broker_equity_snapshot_exists(run_id: str, output_dir: str | None = None) -> bool:
     """Skip an already persisted run before making another broker request."""
-    csv_path = Path(output_dir) / "broker_equity_snapshots.csv"
+    csv_path = _snapshot_path(output_dir)
     if not csv_path.exists() or csv_path.stat().st_size == 0:
         return False
     with csv_path.open("r", newline="", encoding="utf-8") as file_obj:
@@ -81,13 +92,19 @@ def broker_equity_snapshot_exists(run_id: str, output_dir: str = "data/live") ->
 
 
 def append_broker_equity_snapshot(
-    run_id: str, run_date: str, equity: dict[str, Any], output_dir: str = "data/live",
+    run_id: str, run_date: str, equity: dict[str, Any], output_dir: str | None = None,
 ) -> bool:
     """Append one validated row under a process lock; never rewrite old CSVs."""
     row = build_broker_equity_snapshot_row(run_id, run_date, equity)
-    csv_path = Path(output_dir) / "broker_equity_snapshots.csv"
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    with csv_path.open("a+", newline="", encoding="utf-8") as file_obj:
+    csv_path = _snapshot_path(output_dir)
+    flags = os.O_RDWR | os.O_APPEND | READ_FLAGS
+    if output_dir is not None or ENV_VARS["snapshots"] not in os.environ:
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        flags |= os.O_CREAT
+    with os.fdopen(os.open(csv_path, flags, 0o600), "a+", newline="", encoding="utf-8") as file_obj:
+        info = os.fstat(file_obj.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Snapshot must be a regular single-link file.")
         fcntl.flock(file_obj, fcntl.LOCK_EX)
         file_obj.seek(0, os.SEEK_END)
         empty = file_obj.tell() == 0

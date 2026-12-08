@@ -7,18 +7,15 @@ import stat
 from pathlib import Path
 
 if __package__:
+    from .krw_evidence_paths import audit_path as journal_path
     from .reviewed_csv import LOCK_TIMEOUT, read_locked, replace_bytes, sync_directory
 else:  # Support the existing direct performance-report entry point.
+    from krw_evidence_paths import audit_path as journal_path
     from reviewed_csv import LOCK_TIMEOUT, read_locked, replace_bytes, sync_directory
 
 
 class FlowRecoveryRequired(ValueError):
     """The operator must resolve an interrupted change before publication."""
-
-
-def journal_path(ledger: Path) -> Path:
-    """Derive one private audit location from the canonical ledger path."""
-    return ledger.with_name(ledger.name + ".operator-v1")
 
 
 def require_settled(ledger: Path) -> None:

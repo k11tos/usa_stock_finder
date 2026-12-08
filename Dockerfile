@@ -12,6 +12,8 @@ COPY --from=build /usr/local/lib/python3.12/site-packages /usr/local/lib/python3
 COPY . /py_app
 # Verify the final runtime layer, including transitive broker/Telegram imports.
 # Importing main does not invoke its guarded main() entrypoint or contact APIs.
-RUN MPLCONFIGDIR=/tmp/matplotlib python -B -c "import main, broker_equity_snapshot_runner, performance_report_runner; from tools import broker_equity, krw_twr, krw_benchmarks, performance_report; import mojito, requests, telegram; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Seoul')"
+# A private checkout may have mode 0700/0600. The management UID needs
+# read/traverse access to the application baked into the read-only image.
+RUN chmod -R a+rX /py_app && MPLCONFIGDIR=/tmp/matplotlib python -B -c "import main, broker_equity_snapshot_runner, performance_report_runner; from tools import broker_equity, krw_twr, krw_benchmarks, performance_report; import mojito, requests, telegram; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Seoul')"
 ENTRYPOINT [ "python" ]
 CMD ["./main.py"]

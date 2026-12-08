@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
 from tools import krw_flow_web_views as views
+from tools.krw_evidence_paths import require_configured, resolve_evidence
 from tools.krw_flow_evidence import FlowChange, FlowReconciliation
 from tools.krw_flow_register import FlowRegister, RegisterPaths
 from tools.krw_twr import INBOUND, OUTBOUND, OperatorFlowPolicy
@@ -457,16 +458,20 @@ def _service_socket(address, app):
 def main(argv=None):
     """Start a single isolated service using an explicit private socket."""
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("socket", "password-file", "snapshots", "calendar", "ledger", "output"):
+    for name in ("snapshots", "calendar", "ledger"):
+        parser.add_argument(f"--{name}", type=Path)
+    for name in ("socket", "password-file", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("origin", "report-url", "effective-from-run-id", "effective-from-kst"):
         parser.add_argument(f"--{name}", required=True)
     args = parser.parse_args(argv)
+    require_configured(parser, args, "snapshots", "calendar", "ledger")
     try:
         info = args.socket.parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
             raise ValueError("Use a private socket directory writable only by the service owner.")
-        paths = RegisterPaths(args.snapshots, args.calendar, args.ledger, args.output)
+        evidence = resolve_evidence(args.snapshots, args.calendar, args.ledger, output=args.output)
+        paths = RegisterPaths(evidence.snapshots, evidence.calendar, evidence.ledger, args.output)
         policy = OperatorFlowPolicy(args.effective_from_run_id, args.effective_from_kst)
         app = FlowApplication(FlowRegister(paths, policy, read_only_calendar=True),
                               args.origin, args.report_url, _password(args.password_file))

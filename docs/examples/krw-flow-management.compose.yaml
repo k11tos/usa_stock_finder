@@ -1,4 +1,6 @@
 # Standalone example for synthetic data or a separately approved installation.
+# See the Step 6A evidence-layout runbook. Never use the stock data/live
+# directory as KRW_LEDGER_DIR. Keep these container targets stable for audit.
 services:
   krw-flow-management:
     image: "${KRW_FLOW_IMAGE:?reviewed immutable image digest required}"

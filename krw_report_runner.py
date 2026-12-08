@@ -18,15 +18,16 @@ import pandas as pd
 from performance_report_runner import _env_bool, _env_list
 from tools import broker_equity
 from tools.krw_dashboard import write_unavailable_dashboard
+from tools.krw_evidence_paths import evidence_path, lock_path, resolve_evidence
 from tools.krw_flow_evidence import apply_event_bindings, event_bindings
 from tools.krw_flow_journal import (
     FlowJournal, FlowRecoveryRequired, evidence_revision, ledger_revision, require_settled,
 )
-from tools.krw_twr import (DEFAULT_KRW_FLOWS, DEFAULT_OBSERVATION_CALENDAR, OPERATOR_FLOW_POLICY,
+from tools.krw_twr import (OPERATOR_FLOW_POLICY,
                            OperatorFlowPolicy, load_external_flow_ledger, load_observation_calendar)
 from tools.performance_report import REPORT_CHARTS, KrwReportInputs, build_report
 from tools.report_publication import publish_report
-from tools.reviewed_csv import LOCK_TIMEOUT, read_locked, validated_copy, writer_lock
+from tools.reviewed_csv import LOCK_TIMEOUT, read_locked, reader_lock, validated_copy, writer_lock
 
 logger = logging.getLogger(__name__)
 CURRENT = {"current_new", "current_persisted"}
@@ -74,18 +75,17 @@ def post_collection_krw_enabled() -> bool:
 
 
 @contextmanager
-def _locked_inputs():
+def _locked_inputs(paths):
     """Use the collector inode, calendar sidecar, then ledger sidecar lock order."""
-    snapshot_path = broker_equity.BROKER_EQUITY_PATH
-    calendar_path = Path(DEFAULT_OBSERVATION_CALENDAR)
-    ledger_path = Path(DEFAULT_KRW_FLOWS)
+    snapshot_path, calendar_path, ledger_path = paths.snapshots, paths.calendar, paths.ledger
     if not snapshot_path.parent.exists() and not calendar_path.parent.exists() and not ledger_path.parent.exists():
         yield None, None, None, []
         return
     with ExitStack() as stack:
         snapshot, _ = stack.enter_context(read_locked(snapshot_path, "Snapshot", optional=True, timeout=LOCK_TIMEOUT))
-        stack.enter_context(writer_lock(calendar_path, "Calendar", timeout=LOCK_TIMEOUT))
-        stack.enter_context(writer_lock(ledger_path, "Ledger", timeout=LOCK_TIMEOUT))
+        evidence_lock = reader_lock if paths.dedicated else writer_lock
+        stack.enter_context(evidence_lock(calendar_path, "Calendar", timeout=LOCK_TIMEOUT))
+        stack.enter_context(evidence_lock(ledger_path, "Ledger", timeout=LOCK_TIMEOUT))
         require_settled(ledger_path)
         calendar, _ = stack.enter_context(read_locked(calendar_path, "Calendar", optional=True, timeout=LOCK_TIMEOUT))
         ledger, _ = stack.enter_context(read_locked(ledger_path, "Ledger", optional=True, timeout=LOCK_TIMEOUT))
@@ -230,12 +230,13 @@ def newer_report_exists(output, identity):
     return False
 
 
-def _generate_and_publish(output, outcome, expected_run, collection, benchmarks, latest, history):
+def _generate_and_publish(output, outcome, expected_run, collection, benchmarks, latest, history, paths):
+    shared_owner = (output.stat().st_uid, output.stat().st_gid) if paths.dedicated else None
     with TemporaryDirectory(prefix=".krw-report-", dir=output) as temp:
         staged = Path(temp) / "bundle"
         captured = None
         try:
-            with _locked_inputs() as captured:
+            with _locked_inputs(paths) as captured:
                 pass
             _build(staged, outcome, captured, expected_run, collection, benchmarks)
         except FlowRecoveryRequired:
@@ -251,15 +252,17 @@ def _generate_and_publish(output, outcome, expected_run, collection, benchmarks,
             outcome.publication = "superseded"
             return
         if captured is None:
-            publish_report(staged, output, identity=outcome.identity, latest=latest, history=history)
+            publish_report(staged, output, identity=outcome.identity, latest=latest, history=history,
+                           shared_owner=shared_owner)
         else:
             # Check again under the evidence locks and keep them through publication.
-            with _locked_inputs() as current:
+            with _locked_inputs(paths) as current:
                 if captured != current:
                     outcome.identity.update(freshness="inputs_changed", fetched_at_kst=None)
                     staged = Path(temp) / "changed"
                     _write_diagnostic(staged, outcome)
-                publish_report(staged, output, identity=outcome.identity, latest=latest, history=history)
+                publish_report(staged, output, identity=outcome.identity, latest=latest, history=history,
+                               shared_owner=shared_owner)
         outcome.publication = "published"
         outcome.latest_published = latest
 
@@ -297,9 +300,17 @@ def run_krw_report(
             name for name, requested in (("root", True), ("latest", latest), ("history", history)) if requested
         )
     try:
+        snapshots = evidence_path("snapshots", fallback=broker_equity.BROKER_EQUITY_PATH)
+        paths = resolve_evidence(snapshots, output=output)
         output.mkdir(parents=True, exist_ok=True)
-        with writer_lock(output / "scheduled-report", "Scheduled report", timeout=LOCK_TIMEOUT):
-            _generate_and_publish(output, outcome, expected_run, collection, benchmarks, latest, history)
+        report = output / "scheduled-report"
+        if paths.dedicated:
+            lock = lock_path(report).lstat()
+            directory = output.stat()
+            if directory.st_uid == 0 or (lock.st_uid, lock.st_gid) != (directory.st_uid, directory.st_gid):
+                raise ValueError("Provision the shared report directory and its lock for the management UID/GID.")
+        with writer_lock(report, "Scheduled report", timeout=LOCK_TIMEOUT):
+            _generate_and_publish(output, outcome, expected_run, collection, benchmarks, latest, history, paths)
     except Exception as exc:
         outcome.publication = "failed"
         outcome.error = type(exc).__name__

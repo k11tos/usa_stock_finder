@@ -110,8 +110,11 @@ jobs:
             --mount "type=bind,src=$RUNNER_TEMP/krw-test-deps,dst=/test-deps,readonly" \
             -e PYTHONPATH=/test-deps -e MPLCONFIGDIR=/tmp/matplotlib \
             stock-readiness:ci -B -m pytest -q -p no:cacheprovider \
-            tests/test_krw_rollout_integration.py tests/test_verify_rollout.py \
+            tests/test_krw_rollout_integration.py tests/test_verify_rollout.py tests/test_krw_evidence_layout.py \
             tests/test_krw_report_runner.py tests/test_krw_report_diagnostics.py \
             tests/test_krw_flow_register.py tests/test_krw_flow_web.py \
             tests/test_update_krw_external_flows.py tests/test_update_krw_observation_calendar.py \
             tests/test_broker_equity_report.py
+
+      - name: Verify dedicated KRW evidence binds and non-root publication
+        run: bash tests/krw_evidence_mount_smoke.sh stock-readiness:ci

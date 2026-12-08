@@ -6,7 +6,10 @@ Record PASS, FAIL or NOT TESTED for each gate, with the reviewed revision, image
 digest and observation identity where applicable. Keep evidence, configuration,
 logs and browser captures private. F1 uses synthetic data. F2 is read-only.
 Schedule a separate approved maintenance window for live changes in F3–F5.
-F6 requires the next normal scheduled execution.
+F6 requires the next normal scheduled execution. The December 8 F2
+inventory found co-located live evidence and an unverified wildcard listener.
+Complete the [Step 6A checks and layout runbook](krw_evidence_layout.md).
+Image staging and CI alone leave F2 incomplete.
 
 ## F1 — Offline readiness
 
@@ -65,7 +68,9 @@ exchange. Stop for an active job, unresolved override, unexpected flag or
 mount, unverified server mapping, exposure of private paths, or insufficient
 disk space. Use the [existing filesystem probe](krw_rollout_readiness.md#2-preview-privately-and-probe-the-pi-filesystem)
 for the actual report filesystem during the approved window, using private
-scratch and the service identities.
+scratch and the service identities. Record the dedicated-layout migration
+rehearsal, actual privacy checks and bounded Pi resource measurements.
+Hold F3–F6 until F2 passes and the operator approves the applicable gates.
 
 ## F3 — Quiesce, back up and approve the cutover
 
@@ -126,12 +131,17 @@ must be shared physical inodes. Verify with `stat -Lc '%d:%i %a %u:%g %n'` and
 the actual effective mounts. Preserve compatible numeric ownership and the
 journal's bound operator paths and policy. If the existing stock directory
 co-locates these files and the narrow layout cannot be provided with the
-existing mounts, **stop before enabling the management service**. Review a
-separate mount-layout change with the operator before retrying. Writable
+existing mounts, **stop before enabling the management service**. Use the
+[approved Step 6A migration](krw_evidence_layout.md#f3-approved-migration-and-recovery)
+before retrying. Writable
 mounts over unrelated stock state or file-level binds of CSVs that are
 atomically replaced fail the gate.
 
 ## F4 — Private preview and approved no-start recreation
+
+Complete the approved Step 6A migration and strict-only no-start recreation
+using the [layout override](krw_evidence_layout.md#f4-approved-no-start-recreation).
+Save the strict-layout inspect at `$BACKUP/stock.layout.json` for policy review.
 
 Use the Step F isolated filesystem probe first. For the assumption preview,
 use the exact expected latest observation in `INPUT_COPY` and a fresh
@@ -179,9 +189,9 @@ services:
 ```bash
 crontab -l | cmp - "$BACKUP/cron.paused"
 test "$(docker inspect -f '{{.State.Running}}' stock)" = false
-"${base[@]}" -f "$OVERRIDE" create --no-build --pull never --force-recreate stock
-docker inspect stock | python3 "$CHECKER" --already-live --operator-managed \
-  --before "$BACKUP/stock.before.json" --image-id "$IMAGE_ID" >"$BACKUP/operator-check.json"
+"${base[@]}" -f "$LAYOUT_OVERRIDE" -f "$OVERRIDE" create --no-build --pull never --force-recreate stock
+docker inspect stock | python3 "$CHECKER" --already-live --dedicated-layout --operator-managed \
+  --before "$BACKUP/stock.layout.json" --image-id "$IMAGE_ID" >"$BACKUP/operator-check.json"
 ```
 
 Expect the verifier to accept only a new never-started container, the pinned
@@ -282,28 +292,8 @@ original rollback archive. Keep the live ledger and audit at their latest
 reconciled revision and preserve stable lock inodes while writers may hold
 them. A rollback cannot discard new rows or replay an old ledger blindly.
 
-Prefer returning scheduled reporting to strict policy with the current
-image and the original discovered Compose files. If rolling back the image,
-first verify the retained image on copies of the current ledger and journal,
-including events with observation bindings, and confirm strict diagnostic
-behavior. Stop if the older image cannot interpret the current evidence
-safely. Use the reviewed rollback image ID, never an unpinned tag.
-
-```bash
-crontab -l | cmp - "$BACKUP/cron.paused"
-test "$(docker inspect -f '{{.State.Running}}' stock)" = false
-vi "$ROLLBACK_OVERRIDE"
-"${base[@]}" -f "$ROLLBACK_OVERRIDE" create --no-build --pull never --force-recreate stock
-docker inspect stock | python3 "$CHECKER" --already-live \
-  --before "$BACKUP/stock.before.json" --image-id "$ROLLBACK_IMAGE_ID"
-```
-
-Set `ROLLBACK_OVERRIDE` to a new absolute path and `ROLLBACK_IMAGE_ID` to
-the verified local ID for the approved immutable image before running the
-block. The rollback override sets only that image and inherits the original
-strict settings. Compare current data hashes with the new backup, verify
-the existing private URL and archive any stale served result with visible
-status before relying on it. Restore the original cron byte-for-byte after
-verification. A failed post-rollback verification leaves cron paused pending
-operator review. Refer to the [register recovery guide](krw_operator_flow_register.md#publication-and-recovery)
+Return to strict policy using the compatible image and canonical paths.
+Follow the [Step 6A rollback procedure](krw_evidence_layout.md#roll-back-with-current-evidence)
+and restore the original cron only after verification. Refer to the
+[register recovery guide](krw_operator_flow_register.md#publication-and-recovery)
 for interrupted mutations.

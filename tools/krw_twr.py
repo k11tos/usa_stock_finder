@@ -15,10 +15,15 @@ from pathlib import Path
 
 import pandas as pd
 
-DEFAULT_OBSERVATION_CALENDAR = "data/live/krw_observation_calendar.csv"
+if __package__:
+    from .krw_evidence_paths import LEGACY, evidence_path
+else:
+    from krw_evidence_paths import LEGACY, evidence_path
+
+DEFAULT_OBSERVATION_CALENDAR = str(LEGACY["calendar"])
 CALENDAR_HEADERS = ["date", "collection", "verification_status", "source", "description"]
 
-DEFAULT_KRW_FLOWS = "data/live/krw_external_flows.csv"
+DEFAULT_KRW_FLOWS = str(LEGACY["ledger"])
 FLOW_HEADERS = [
     "record_id", "interval_start", "interval_end", "effective_at", "amount_krw",
     "currency", "classification", "timing", "source", "description", "verification_status",
@@ -113,11 +118,11 @@ class ObservationCalendar:
                 yield "scheduled_observation_missing", f"Missing scheduled observation on {key}; interval TWR is N/A."
 
 
-def load_observation_calendar(path: str | Path = DEFAULT_OBSERVATION_CALENDAR) -> ObservationCalendar:
+def load_observation_calendar(path: str | Path | None = None) -> ObservationCalendar:
     """No inferred weekends or holidays: every selected KST date needs reviewed evidence."""
     result = ObservationCalendar()
     try:
-        with Path(path).open(encoding="utf-8", newline="") as handle:
+        with evidence_path("calendar", path).open(encoding="utf-8", newline="") as handle:
             fcntl.flock(handle, fcntl.LOCK_SH)
             reader = csv.DictReader(handle, strict=True)
             if reader.fieldnames != CALENDAR_HEADERS:
@@ -187,12 +192,12 @@ def _parse_row(raw: dict) -> dict:
     return row
 
 
-def load_external_flow_ledger(path: str | Path = DEFAULT_KRW_FLOWS, *,
+def load_external_flow_ledger(path: str | Path | None = None, *,
                               allow_empty: bool = False) -> ExternalFlowLedger:
     """Recognize initialization only after validating the header and all rows."""
     result = ExternalFlowLedger()
     try:
-        with Path(path).open(encoding="utf-8", newline="") as handle:
+        with evidence_path("ledger", path).open(encoding="utf-8", newline="") as handle:
             fcntl.flock(handle, fcntl.LOCK_SH)
             reader = csv.DictReader(handle, strict=True)
             if reader.fieldnames != FLOW_HEADERS:

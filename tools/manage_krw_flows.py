@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 
+from tools.krw_evidence_paths import require_configured, resolve_evidence
 from tools.krw_flow_evidence import BOUNDARY_ORDER, FlowChange, FlowReconciliation
 from tools.krw_flow_register import FlowRegister, RegisterPaths
 from tools.krw_twr import INBOUND, OUTBOUND, OperatorFlowPolicy
@@ -57,8 +58,9 @@ def _change(args):
 def main(argv=None):
     """Print a JSON result. Exit 1 for invalid inputs and 3 for regeneration failure."""
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("snapshots", "calendar", "ledger", "output"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
+    for name in ("snapshots", "calendar", "ledger"):
+        parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--effective-from-run-id", required=True)
     parser.add_argument("--effective-from-kst", required=True)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -79,9 +81,11 @@ def main(argv=None):
     confirmation.add_argument("--plan-id", help="Confirm the exact reconciliation previewed with this ID.")
     _reconciliation_args(reconcile)
     args = parser.parse_args(argv)
+    require_configured(parser, args, "snapshots", "calendar", "ledger")
     try:
+        paths = resolve_evidence(args.snapshots, args.calendar, args.ledger, output=args.output)
         register = FlowRegister(
-            RegisterPaths(args.snapshots, args.calendar, args.ledger, args.output),
+            RegisterPaths(paths.snapshots, paths.calendar, paths.ledger, args.output),
             OperatorFlowPolicy(args.effective_from_run_id, args.effective_from_kst),
         )
         if args.command == "preview" or (args.command == "reconcile" and args.preview):

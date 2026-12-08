@@ -17,6 +17,7 @@ from tempfile import NamedTemporaryFile
 
 import pandas as pd
 
+from tools.krw_evidence_paths import require_configured, resolve_evidence
 from tools.broker_equity import KST, parse_broker_equity
 from tools.krw_flow_journal import require_settled
 from tools.krw_twr import ATTESTATIONS, FLOW_HEADERS, load_external_flow_ledger, load_observation_calendar
@@ -281,9 +282,9 @@ def _validate_args(args):
 def main(argv=None):
     """Return 0 for success, 1 for invalid input or I/O, 2 for usage, 3 for a blocked plan."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshots", type=Path, required=True, help="Explicit broker snapshot CSV")
-    parser.add_argument("--calendar", type=Path, required=True, help="Explicit reviewed KST observation calendar CSV")
-    parser.add_argument("--ledger", type=Path, required=True, help="Explicit external-flow ledger CSV")
+    parser.add_argument("--snapshots", type=Path, help="Explicit broker snapshot CSV")
+    parser.add_argument("--calendar", type=Path, help="Explicit reviewed KST observation calendar CSV")
+    parser.add_argument("--ledger", type=Path, help="Explicit external-flow ledger CSV")
     parser.add_argument("--start", required=True, help="Exact opening KST observation date")
     parser.add_argument("--end", required=True, help="Exact closing KST observation date")
     evidence = parser.add_mutually_exclusive_group()
@@ -294,7 +295,10 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true", help="Apply the reviewed evidence (default: plan only)")
     parser.add_argument("--plan-id", help="ID from the reviewed evidence plan")
     args = parser.parse_args(argv)
+    require_configured(parser, args, "snapshots", "calendar", "ledger")
     try:
+        paths = resolve_evidence(args.snapshots, args.calendar, args.ledger)
+        args.snapshots, args.calendar, args.ledger = paths.snapshots, paths.calendar, paths.ledger
         _validate_args(args)
         plan = _run(args)
     except (UnicodeError, csv.Error, OverflowError):
