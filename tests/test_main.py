@@ -14,7 +14,8 @@ from unittest.mock import ANY, MagicMock, patch, mock_open
 import numpy as np
 import pandas as pd
 import main as main_module
-from stock_analysis import UsaStockFinder
+from live_market_data import completed_sessions
+from stock_analysis import TrendStatus, UsaStockFinder
 from main import (
     _filter_buy_candidates_by_event_quarantine,
     _filter_buy_candidates_by_special_situation,
@@ -1271,7 +1272,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
         finder = MagicMock()
         finder.check_avsl_sell_signal.return_value = {"AAPL": False, "MISSING": False}
         finder.get_trend_template_diagnostics.return_value = {
-            "AAPL": {"final_result": True, "failed_conditions": []}
+            "AAPL": {"status": TrendStatus.PASS, "final_result": True, "failed_conditions": []}
         }
         current_holdings_detail = [{"symbol": "AAPL", "quantity": 1.0}, {"symbol": "MISSING", "quantity": 1.0}]
 
@@ -1296,6 +1297,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
         finder.check_avsl_sell_signal.return_value = {"AAPL": False}
         finder.get_trend_template_diagnostics.return_value = {
             "AAPL": {
+                "status": TrendStatus.FAIL,
                 "final_result": False,
                 "failed_conditions": ["ma200_increasing", "positive_volume_price_correlation"],
             }
@@ -1386,7 +1388,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             mock_validate.assert_called_once()
             mock_fetch_holdings.assert_called_once()
             mock_read_csv.assert_called_once()
-            mock_finder_cls.assert_called_once_with(["AAPL", "MSFT", "TSLA"])
+            mock_finder_cls.assert_called_once_with(["AAPL", "MSFT", "TSLA"], live=True)
             mock_calculate_correlations.assert_called_once_with(mock_finder)
             mock_select_stocks.assert_called_once()
             mock_evaluate_sell.assert_called_once()
@@ -1479,30 +1481,33 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
 
     def test_main_real_finder_excludes_prth_like_candidate_before_buy_output(self):
         """Real OHLC detection must keep a stale-gap pinned symbol out of the buy funnel."""
+        as_of = datetime.fromisoformat("2026-12-16T08:00:00+00:00")
+        sessions = completed_sessions(as_of)
         prth = "PRTH"
         momentum = "MOMO"
-        pre_event_close = np.linspace(50.0, 100.0, 249)
+        pre_event_close = np.linspace(50.0, 100.0, len(sessions) - 11)
         pinned_close = np.array(
             [130.00, 130.05, 129.98, 130.02, 130.04, 129.99, 130.01, 130.03, 130.00, 130.02]
         )
         close_by_symbol = {
             prth: np.concatenate([pre_event_close, [130.0], pinned_close]),
-            momentum: np.linspace(30.0, 90.0, 260),
+            momentum: np.linspace(30.0, 90.0, len(sessions)),
         }
         ohlc_data: dict[tuple[str, str], np.ndarray] = {}
         for symbol, close in close_by_symbol.items():
+            ohlc_data[("Open", symbol)] = close
             ohlc_data[("High", symbol)] = close * 1.001
             ohlc_data[("Low", symbol)] = close * 0.999
             ohlc_data[("Close", symbol)] = close
             ohlc_data[("Volume", symbol)] = np.linspace(1000.0, 2000.0, len(close))
         synthetic_data = pd.DataFrame(
             ohlc_data,
-            index=pd.date_range("2024-01-01", periods=260, freq="B"),
+            index=sessions,
         )
         synthetic_data.columns = pd.MultiIndex.from_tuples(synthetic_data.columns)
 
         with patch("stock_analysis.yf.download", return_value=synthetic_data):
-            finder = UsaStockFinder([prth, momentum])
+            finder = UsaStockFinder([prth, momentum], live=True, as_of=as_of)
             correlations = calculate_correlations(finder)
             trend_buy_items, _ = select_stocks(finder, correlations)
             event_metrics = finder.get_event_quarantine_metrics(prth)
@@ -1515,6 +1520,10 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             self.assertLessEqual(pinned_metrics["post_gap_atr_pct"], 0.015)
 
             with ExitStack() as stack:
+                stack.enter_context(patch("main.UsaStockFinder",
+                                          side_effect=lambda symbols, **kwargs: UsaStockFinder(
+                                              symbols, as_of=as_of, **kwargs,
+                                          )))
                 stack.enter_context(patch("main.setup_logging"))
                 stack.enter_context(patch("main.load_dotenv"))
                 stack.enter_context(patch("main.is_within_execution_window", return_value=True))
@@ -1577,23 +1586,26 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
 
     def test_real_finder_quarantines_tracked_only_recent_gap_before_pinned_filter_matures(self):
         """A data.json-only recent gap remains quarantined before mature pinned detection applies."""
+        as_of = datetime.fromisoformat("2026-12-16T08:00:00+00:00")
+        sessions = completed_sessions(as_of)
         symbol = "TRACKONLY"
-        close = np.concatenate([np.linspace(50.0, 100.0, 256), [120.0, 120.02, 119.99, 120.01]])
+        close = np.concatenate([np.linspace(50.0, 100.0, len(sessions) - 4), [120.0, 120.02, 119.99, 120.01]])
         synthetic_data = pd.DataFrame(
             {
+                ("Open", symbol): close,
                 ("High", symbol): close * 1.001,
                 ("Low", symbol): close * 0.999,
                 ("Close", symbol): close,
                 ("Volume", symbol): np.linspace(1000.0, 2000.0, len(close)),
             },
-            index=pd.date_range("2024-01-01", periods=len(close), freq="B"),
+            index=sessions,
         )
         synthetic_data.columns = pd.MultiIndex.from_tuples(synthetic_data.columns)
         persisted_only_symbols = {symbol}
         broker_holding_symbols: set[str] = set()
 
         with patch("stock_analysis.yf.download", return_value=synthetic_data):
-            finder = UsaStockFinder([symbol])
+            finder = UsaStockFinder([symbol], live=True, as_of=as_of)
             correlations = calculate_correlations(finder)
             event_metrics = finder.get_event_quarantine_metrics(symbol)
             pinned_metrics = finder.get_special_situation_price_pinned_metrics(symbol)
@@ -1604,6 +1616,10 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             self.assertIn(symbol, select_stocks(finder, correlations)[0])
 
             with ExitStack() as stack:
+                stack.enter_context(patch("main.UsaStockFinder",
+                                          side_effect=lambda symbols, **kwargs: UsaStockFinder(
+                                              symbols, as_of=as_of, **kwargs,
+                                          )))
                 stack.enter_context(patch("main.setup_logging"))
                 stack.enter_context(patch("main.load_dotenv"))
                 stack.enter_context(patch("main.is_within_execution_window", return_value=True))
@@ -1727,7 +1743,7 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             self.assertEqual(funnel_stage_counts["initial_input_symbols"], 2)
             self.assertEqual(entry_symbol_set, {"AAPL", "MSFT"})
             mock_read_csv.assert_called_once()
-            mock_finder_cls.assert_called_once_with(["AAPL", "MSFT", "TSLA"])
+            mock_finder_cls.assert_called_once_with(["AAPL", "MSFT", "TSLA"], live=True)
 
 
     def test_prepare_finder_candidates_attaches_core_quant_source_pool(self):

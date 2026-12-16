@@ -67,7 +67,7 @@ from sell_signals import (
     evaluate_sell_decisions,
     select_current_price,
 )
-from stock_analysis import UsaStockFinder
+from stock_analysis import TrendStatus, UsaStockFinder
 from stock_operations import (
     APIError,
     StockSnapshot,
@@ -969,7 +969,7 @@ def calculate_sell_quantities(
             logger.info("SELL_CAP %s: %d orderable whole shares of %s held", symbol, shares_to_sell, current_quantity)
 
         # 가격 검증: holdings의 current_price와 finder.current_price 비교
-        holding_current_price = holding.get("current_price", 0.0)
+        holding_current_price = holding.get("broker_quote_price", holding.get("current_price"))
         finder_current_price = finder.current_price.get(symbol, 0.0)
         avg_price = holding.get("avg_price", 0.0)
         profit_loss_rate = holding.get("profit_loss_rate", 0.0)
@@ -978,7 +978,7 @@ def calculate_sell_quantities(
         current_price = select_current_price(finder_current_price, holding_current_price)
 
         logger.debug(
-            "%s: 매도 수량 계산 - avg_price=%.4f, holding_current_price=%.4f, finder_current_price=%.4f, "
+            "%s: 매도 수량 계산 - avg_price=%.4f, holding_current_price=%s, finder_current_price=%s, "
             "selected_price=%.4f, profit_loss_rate=%.4f%%, quantity=%.2f",
             symbol,
             avg_price,
@@ -1161,13 +1161,9 @@ def _prepare_finder_and_candidates(
         len(analysis_symbols),
     )
 
-    finder = UsaStockFinder(analysis_symbols)
+    finder = UsaStockFinder(analysis_symbols, live=True)
     finder.source_pool_by_symbol = {symbol: source_pool_by_symbol[symbol] for symbol in entry_symbols}
     finder.watch_source_counts = source_counts
-
-    if not finder.is_data_valid():
-        logger.error("Invalid data in UsaStockFinder")
-        return None
 
     correlation = calculate_correlations(finder)
     buy_items, not_sell_items = select_stocks(finder, correlation)
@@ -1180,6 +1176,18 @@ def _prepare_finder_and_candidates(
         "exchange_eligible_symbols": len(entry_symbols),
         "trend_eligible_symbols": len(buy_items),
     }
+    unavailable_symbols = set(getattr(finder, "data_issues", {}))
+    if unavailable_symbols:
+        funnel_stage_counts.update(
+            unavailable_ohlcv=len(unavailable_symbols),
+            unavailable_entry_ohlcv=len(entry_symbol_set & unavailable_symbols),
+            evaluated_entry_ohlcv=len(entry_symbol_set - unavailable_symbols),
+        )
+        logger.warning(
+            "Degraded live OHLCV coverage: unavailable=%d/%d; unavailable entries=%d/%d",
+            len(unavailable_symbols), len(analysis_symbols),
+            funnel_stage_counts["unavailable_entry_ohlcv"], len(entry_symbol_set),
+        )
     funnel_stage_counts.update(source_counts)
     return finder, buy_items, not_sell_items, entry_symbol_set, funnel_stage_counts
 
@@ -1342,19 +1350,19 @@ def _evaluate_and_log_sell_decisions(
     not_sell_items: list[str],
     entry_symbol_set: set[str],
 ) -> dict[str, SellDecision]:
-    """Evaluate sell decisions and keep existing diagnostics/logging unchanged."""
+    """Evaluate holding exits and log their trend evidence."""
     avsl_signals = finder.check_avsl_sell_signal()
     avsl_count = sum(1 for v in avsl_signals.values() if v)
     logger.info("AVSL signal evaluation complete - AVSL=True count: %d", avsl_count)
     holding_trend_diagnostics = finder.get_trend_template_diagnostics(StrategyConfig.MARGIN_RELAXED)
-    holding_trend_template = {
-        symbol: bool(diagnostics["final_result"]) for symbol, diagnostics in holding_trend_diagnostics.items()
+    holding_status = {
+        holding["symbol"]: holding_trend_diagnostics.get(holding["symbol"], {}).get("status", TrendStatus.UNKNOWN)
+        for holding in current_holdings_detail
+        if holding.get("symbol")
     }
-    holding_symbols = {holding.get("symbol", "") for holding in current_holdings_detail}
-    holding_trend_exit_signals = {
-        symbol: symbol in holding_trend_template and not holding_trend_template[symbol]
-        for symbol in holding_symbols
-        if symbol
+    holding_trend_exit_signals = {symbol: status == TrendStatus.FAIL for symbol, status in holding_status.items()}
+    unavailable_history = {
+        symbol for symbol, status in holding_status.items() if status not in (TrendStatus.PASS, TrendStatus.FAIL)
     }
     trend_exit_count = sum(1 for should_exit in holding_trend_exit_signals.values() if should_exit)
     logger.info("보유종목 TREND exit 시그널 확인 완료 - trend_exit=True인 종목: %d개", trend_exit_count)
@@ -1375,6 +1383,7 @@ def _evaluate_and_log_sell_decisions(
         selected_not_sell=not_sell_items,
         avsl_signals=avsl_signals,
         holding_trend_exit_signals=holding_trend_exit_signals,
+        unavailable_history=unavailable_history,
         reset_trailing_on_exit=False,
     )
 
@@ -1780,10 +1789,16 @@ def main() -> None:
     }
     clear_trailing_state_for_full_exits(full_exit_decisions)
     final_items = update_final_items(us_stock_holdings, actionable_buy_items, not_sell_items, full_exit_decisions)
+    coverage = {}
+    if funnel_stage_counts.get("unavailable_ohlcv"):
+        coverage = {key: funnel_stage_counts[key] for key in (
+            "unavailable_ohlcv", "unavailable_entry_ohlcv", "evaluated_entry_ohlcv",
+        )}
     daily_message = build_daily_report_message(
         report_date=str(date.today()),
         final_buy_candidates=funnel_stage_counts["final_buy_candidates"],
         trade_lines=telegram_message,
+        **coverage,
     )
     try:
         save_json(final_items, "data/data.json")
@@ -1801,7 +1816,7 @@ def main() -> None:
     post_collection_report = post_collection_krw_enabled()
     if post_collection_report:
         _send_daily_report(daily_message)
-    elif telegram_message:
+    elif telegram_message or coverage:
         # Report generation downloads benchmark data and writes artifacts. It is
         # optional, so never put it on the actionable-trade delivery path.
         _send_daily_report(daily_message)

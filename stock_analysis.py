@@ -16,6 +16,8 @@ Main Classes:
 """
 
 import logging
+from datetime import datetime, timezone
+from enum import StrEnum
 from typing import Any, Dict, List
 
 import numpy as np
@@ -23,9 +25,16 @@ import pandas as pd
 import yfinance as yf
 
 from config import AVSLConfig, DataQualityConfig, StrategyConfig
+from live_market_data import DataIssue, download_live_history
 from original_avsl import calculate_original_avsl
 
 logger = logging.getLogger(__name__)
+
+
+class TrendStatus(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    UNKNOWN = "UNKNOWN"
 
 
 class UsaStockFinder:
@@ -43,18 +52,24 @@ class UsaStockFinder:
         current_price (Dict[str, float]): Current closing prices for each symbol
     """
 
-    def __init__(self, symbols: List[str]):
+    def __init__(self, symbols: List[str], *, live: bool = False, as_of: datetime | None = None):
         """
         Initialize the UsaStockFinder with stock symbols and fetch historical data.
 
         Args:
             symbols (List[str]): List of stock ticker symbols to analyze
+            live: Require a complete year of validated exchange sessions for live decisions.
+            as_of: Override the timezone-aware live evaluation time for reproducibility.
 
         Note:
             - Fetches 1 year of daily data from Yahoo Finance
             - Calculates initial high, low, and current prices for each symbol
         """
-        self.stock_data = yf.download(symbols, period="1y", interval="1d", auto_adjust=True)
+        self.data_issues: dict[str, DataIssue] = {}
+        if live:
+            self.stock_data, self.data_issues = download_live_history(symbols, as_of or datetime.now(timezone.utc))
+        else:
+            self.stock_data = yf.download(symbols, period="1y", interval="1d", auto_adjust=True)
         self.symbols = symbols
         self.last_high = {}
         self.last_low = {}
@@ -72,7 +87,8 @@ class UsaStockFinder:
                     self.last_high[symbol] = 0.0
                     self.current_price[symbol] = 0.0
                     self.last_low[symbol] = 0.0
-                    print(f"Warning: No data available for {symbol}")
+                    if not live:
+                        print(f"Warning: No data available for {symbol}")
             except (IndexError, KeyError, AttributeError) as e:
                 # Set default values when error occurs
                 self.last_high[symbol] = 0.0
@@ -91,7 +107,8 @@ class UsaStockFinder:
             bool: True if the symbol data is valid, False otherwise
         """
         return (
-            symbol in self.stock_data["High"]
+            symbol not in getattr(self, "data_issues", {})
+            and symbol in self.stock_data["High"]
             and symbol in self.stock_data["Close"]
             and symbol in self.stock_data["Low"]
             and not self.stock_data["High"][symbol].empty
@@ -423,7 +440,7 @@ class UsaStockFinder:
         Returns:
             bool: True if the stock data contains valid information, False otherwise
         """
-        return not self.stock_data.empty
+        return not self.stock_data.empty and len(self.data_issues) < len(self.symbols)
 
     def _compare_with_threshold(
         self, metric: Dict[str, float], threshold: Dict[str, float], comparison_func, margin: float
@@ -655,44 +672,40 @@ class UsaStockFinder:
 
         diagnostics: Dict[str, Dict[str, Any]] = {}
         for symbol in self.symbols:
-            has_sufficient_ma_data = not (
-                latest_50_ma[symbol] == 0.0 or latest_150_ma[symbol] == 0.0 or latest_200_ma[symbol] == 0.0
+            issue = getattr(self, "data_issues", {}).get(symbol)
+            has_sufficient_ma_data = all(
+                np.isfinite(ma) and ma > 0
+                for ma in (latest_50_ma[symbol], latest_150_ma[symbol], latest_200_ma[symbol])
             )
+            if issue is not None or not has_sufficient_ma_data:
+                diagnostics[symbol] = {
+                    "status": TrendStatus.UNKNOWN,
+                    "data_issue": issue,
+                    "final_result": False,
+                    "has_sufficient_ma_data": False,
+                    "conditions": {},
+                    "failed_conditions": [],
+                }
+                continue
 
             conditions = {
-                "price_above_ma150": has_sufficient_ma_data
-                and current_price[symbol] >= latest_150_ma[symbol] * (1 - margin),
-                "price_above_ma200": has_sufficient_ma_data
-                and current_price[symbol] >= latest_200_ma[symbol] * (1 - margin),
-                "ma150_above_ma200": has_sufficient_ma_data
-                and latest_150_ma[symbol] >= latest_200_ma[symbol] * (1 - margin),
-                "ma200_increasing": has_sufficient_ma_data and is_ma_increasing[symbol],
-                "ma50_above_ma150": has_sufficient_ma_data
-                and latest_50_ma[symbol] >= latest_150_ma[symbol] * (1 - margin),
-                "ma50_above_ma200": has_sufficient_ma_data
-                and latest_50_ma[symbol] >= latest_200_ma[symbol] * (1 - margin),
-                "price_above_ma50": (
-                    has_sufficient_ma_data and current_price[symbol] >= latest_50_ma[symbol] * (1 - margin)
-                ),
+                "price_above_ma150": current_price[symbol] >= latest_150_ma[symbol] * (1 - margin),
+                "price_above_ma200": current_price[symbol] >= latest_200_ma[symbol] * (1 - margin),
+                "ma150_above_ma200": latest_150_ma[symbol] >= latest_200_ma[symbol] * (1 - margin),
+                "ma200_increasing": is_ma_increasing[symbol],
+                "ma50_above_ma150": latest_50_ma[symbol] >= latest_150_ma[symbol] * (1 - margin),
+                "ma50_above_ma200": latest_50_ma[symbol] >= latest_200_ma[symbol] * (1 - margin),
+                "price_above_ma50": current_price[symbol] >= latest_50_ma[symbol] * (1 - margin),
                 "above_52_week_low_threshold": is_above_low[symbol],
                 "above_52_week_high_threshold": is_above_75_percent_of_high[symbol],
                 "positive_volume_price_correlation": is_increasing_with_volume_and_price[symbol],
             }
 
             failed_conditions = [name for name, passed in conditions.items() if not passed]
-            if not has_sufficient_ma_data:
-                failed_conditions.insert(0, "has_sufficient_ma_data")
-                logger.debug(
-                    "%s: Cannot evaluate trend template due to insufficient data "
-                    "(MA50: %.2f, MA150: %.2f, MA200: %.2f)",
-                    symbol,
-                    latest_50_ma[symbol],
-                    latest_150_ma[symbol],
-                    latest_200_ma[symbol],
-                )
-
-            final_result = has_sufficient_ma_data and all(conditions.values())
+            final_result = not failed_conditions
             diagnostics[symbol] = {
+                "status": TrendStatus.PASS if final_result else TrendStatus.FAIL,
+                "data_issue": None,
                 "final_result": final_result,
                 "has_sufficient_ma_data": has_sufficient_ma_data,
                 "conditions": conditions,
@@ -729,7 +742,11 @@ class UsaStockFinder:
             Dict[str, float]: Dictionary of correlation percentages for each symbol
         """
         period_data = self.stock_data.tail(recent_days)
-        return {symbol: self._calculate_price_volume_correlation(period_data, symbol) for symbol in self.symbols}
+        issues = getattr(self, "data_issues", {})
+        return {
+            symbol: 0.0 if symbol in issues else self._calculate_price_volume_correlation(period_data, symbol)
+            for symbol in self.symbols
+        }
 
     def _compare_volume_price(self, period_data, symbol: str, margin: float) -> bool:
         """
@@ -763,7 +780,11 @@ class UsaStockFinder:
             Dict[str, bool]: True if price increases occur with above-average volume
         """
         period_data = self.stock_data.tail(recent_days)
-        return {symbol: self._compare_volume_price(period_data, symbol, margin) for symbol in self.symbols}
+        issues = getattr(self, "data_issues", {})
+        return {
+            symbol: symbol not in issues and self._compare_volume_price(period_data, symbol, margin)
+            for symbol in self.symbols
+        }
 
     def calculate_original_avsl_report(self, symbol: str) -> pd.DataFrame | None:
         """Return original Buff Dormeier AVSL diagnostics for live sell decisions.
@@ -772,7 +793,7 @@ class UsaStockFinder:
         network APIs. Its latest valid ``original_avsl`` value is the live AVSL
         sell implementation used by ``check_avsl_sell_signal()``.
         """
-        if not AVSLConfig.ENABLED:
+        if not AVSLConfig.ENABLED or symbol in getattr(self, "data_issues", {}):
             return None
 
         try:

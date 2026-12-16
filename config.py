@@ -224,6 +224,13 @@ class AVSLConfig:
 class DataQualityConfig:
     """Data quality and validation parameters."""
 
+    # Live batch wall-clock budgets and yfinance request limits.
+    OHLCV_INITIAL_BUDGET_SECONDS = 30
+    OHLCV_RETRY_BUDGET_SECONDS = 15
+    OHLCV_REQUEST_TIMEOUT_SECONDS = 4
+    OHLCV_DOWNLOAD_WORKERS = 4
+    OHLCV_DOWNLOAD_BATCH_SIZE = 4
+
     # Minimum data points required for analysis
     MIN_DATA_POINTS_MA_50 = int(os.getenv("MIN_DATA_POINTS_MA_50", "50"))
     MIN_DATA_POINTS_MA_150 = int(os.getenv("MIN_DATA_POINTS_MA_150", "150"))

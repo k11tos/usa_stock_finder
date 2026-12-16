@@ -13,9 +13,11 @@ would not trigger a sell signal.
 """
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
+from numbers import Real
 from typing import Any, Dict, List
 
 from config import StrategyConfig
@@ -36,9 +38,12 @@ from trailing_stop import (
 logger = logging.getLogger(__name__)
 
 
-def select_current_price(finder_price: float, holding_price: float) -> float:
-    """Return sell-calculation price, preferring positive finder price."""
-    return finder_price if finder_price > 0 else holding_price
+def select_current_price(finder_price: float | None, holding_price: float | None) -> float:
+    """Return the first usable market price, or zero if both are unavailable."""
+    for price in (finder_price, holding_price):
+        if isinstance(price, Real) and not isinstance(price, bool) and math.isfinite(price) and price > 0:
+            return float(price)
+    return 0.0
 
 
 class SellReason(str, Enum):
@@ -115,6 +120,7 @@ def evaluate_sell_decisions(
     avsl_signals: Dict[str, bool],
     holding_trend_exit_signals: Dict[str, bool] | None = None,
     *,
+    unavailable_history: set[str] | None = None,
     reset_trailing_on_exit: bool = True,
 ) -> Dict[str, SellDecision]:
     """
@@ -138,6 +144,8 @@ def evaluate_sell_decisions(
         avsl_signals (Dict[str, bool]): Dictionary of AVSL sell signals {symbol: bool}
         holding_trend_exit_signals (Dict[str, bool] | None): Explicit trend-exit
             signals for holdings {symbol: bool}
+        unavailable_history: Symbols with unknown historical data. Only an
+            independent broker quote can support a stop-loss for these holdings.
         reset_trailing_on_exit (bool): Clear trailing state on a sell decision.
             Live callers defer cleanup until sell sizing confirms a full exit.
 
@@ -156,6 +164,7 @@ def evaluate_sell_decisions(
     # 트레일링 스탑 상태 로드 (한 번만)
     trailing_state = load_trailing_state()
     trailing_state_modified = False
+    unavailable_symbols = set(getattr(finder, "data_issues", {})) | (unavailable_history or set())
 
     for holding in holdings:
         symbol = holding.get("symbol", "")
@@ -170,16 +179,15 @@ def evaluate_sell_decisions(
             decisions[symbol] = SellDecision(symbol, SellReason.NONE, 0.0)
             continue
 
-        avg_price = holding.get("avg_price", 0.0)
-
-        # finder.current_price 우선 사용, 없거나 0이면 holdings의 current_price 사용
-        finder_price = finder.current_price.get(symbol, 0.0)
-        holding_price = holding.get("current_price", 0.0)
+        avg_price = select_current_price(holding.get("avg_price"), None)
+        history_unavailable = symbol in unavailable_symbols
+        finder_price = None if history_unavailable else finder.current_price.get(symbol)
+        holding_price = holding.get("broker_quote_price", holding.get("current_price"))
         current_price = select_current_price(finder_price, holding_price)
 
         # 기본 정보 로깅
         logger.debug(
-            "%s: 매도 평가 시작 - avg_price=%.4f, finder.current_price=%.4f, holding.current_price=%.4f, "
+            "%s: 매도 평가 시작 - avg_price=%.4f, finder.current_price=%s, broker_quote_price=%s, "
             "selected_price=%.4f, quantity=%.2f",
             symbol,
             avg_price,
@@ -234,13 +242,17 @@ def evaluate_sell_decisions(
                 )
             if current_price <= 0:
                 logger.warning(
-                    "%s: Stop Loss 체크 불가 - current_price=%.4f <= 0 (finder=%.4f, holding=%.4f, 둘 다 0 이하)",
+                    "%s: Stop Loss 체크 불가 - current_price=%.4f <= 0 (finder=%s, broker quote=%s)",
                     symbol,
                     current_price,
                     finder_price,
                     holding_price,
                 )
 
+        if history_unavailable:
+            logger.info("%s: OHLCV exits and trailing updates skipped because history is unavailable", symbol)
+            decisions[symbol] = SellDecision(symbol, SellReason.NONE, 0.0)
+            continue
 
         # Tier 2: Special Situation Take Profit (price-pinned event gain realization)
         if StrategyConfig.SPECIAL_SITUATION_TAKE_PROFIT_ENABLED and avg_price > 0 and current_price > 0:

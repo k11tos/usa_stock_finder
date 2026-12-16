@@ -91,12 +91,23 @@ def build_daily_report_message(
     final_buy_candidates: int,
     trade_lines: list[str] | None = None,
     performance_message: str | None = None,
+    *,
+    unavailable_ohlcv: int = 0,
+    unavailable_entry_ohlcv: int = 0,
+    evaluated_entry_ohlcv: int = 0,
 ) -> str:
     """Combine candidate status, optional performance, and existing trade details."""
-    sections = [
-        f"usa_stock_finder 일일 리포트\n{report_date}",
-        f"매수 현황\n최종 매수 후보: {final_buy_candidates}종목",
-    ]
+    sections = [f"usa_stock_finder 일일 리포트\n{report_date}"]
+    if unavailable_ohlcv:
+        sections.append(
+            f"⚠️ 시세 데이터 장애 (OHLCV)\n{unavailable_ohlcv}종목의 과거 시세 분석 불가"
+            f" (매수 검토 대상 {unavailable_entry_ohlcv}종목 포함)."
+        )
+    if unavailable_entry_ohlcv and not evaluated_entry_ohlcv:
+        sections.append("매수 현황\n시세 데이터 부족으로 매수 후보를 평가하지 못했습니다.")
+    else:
+        scope = " (평가 가능 종목 기준)" if unavailable_entry_ohlcv else ""
+        sections.append(f"매수 현황\n최종 매수 후보: {final_buy_candidates}종목{scope}")
     if performance_message:
         sections.append(performance_message)
     if trade_lines:
