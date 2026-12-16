@@ -245,16 +245,20 @@ class DataQualityConfig:
     @classmethod
     def ohlcv_timeouts(cls) -> tuple[float, float, float]:
         """Read and validate live collection limits after runtime environment loading."""
-        values = []
-        for name in ("OHLCV_INITIAL_BUDGET_SECONDS", "OHLCV_RETRY_BUDGET_SECONDS", "OHLCV_REQUEST_TIMEOUT_SECONDS"):
+        def seconds(name: str) -> float:
             try:
                 value = float(os.getenv(name, str(getattr(cls, name))))
             except ValueError as exc:
                 raise ConfigError(f"{name} must be a positive finite number of seconds") from exc
             if not math.isfinite(value) or not 0 < value <= TIMEOUT_MAX:
                 raise ConfigError(f"{name} must be positive and at most {TIMEOUT_MAX:g} seconds")
-            values.append(value)
-        return tuple(values)
+            return value
+
+        return (
+            seconds("OHLCV_INITIAL_BUDGET_SECONDS"),
+            seconds("OHLCV_RETRY_BUDGET_SECONDS"),
+            seconds("OHLCV_REQUEST_TIMEOUT_SECONDS"),
+        )
 
 
 class APIConfig:

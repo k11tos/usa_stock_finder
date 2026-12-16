@@ -1469,7 +1469,9 @@ def _derive_sell_quantities(
 
     logger.info("매도 수량 계산 시작 - 대상 종목: %s", ", ".join(all_sell_items))
     exit_prices = {symbol: decision.price for symbol, decision in sell_decisions.items() if decision.price is not None}
-    sell_quantities = calculate_sell_quantities(all_sell_items, finder, current_holdings_detail, exit_prices=exit_prices)
+    sell_quantities = calculate_sell_quantities(
+        all_sell_items, finder, current_holdings_detail, exit_prices=exit_prices,
+    )
     if sell_quantities:
         logger.info("매도 수량 계산 완료 - %d개 종목", len(sell_quantities))
         for symbol, sell_info in sell_quantities.items():
