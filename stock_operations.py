@@ -391,6 +391,7 @@ def _holding_detail(row: dict[str, Any], symbol: str, quantity: float, orderable
         "orderable_quantity": orderable,
         "avg_price": avg_price,
         "current_price": current_price,
+        "broker_quote_price": market_price,
         "evaluation_amount": evaluation_amount,
         "profit_loss": profit_loss,
         "profit_loss_rate": profit_loss_rate,

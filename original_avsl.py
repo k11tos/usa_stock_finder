@@ -66,6 +66,11 @@ def _dynamic_rolling_std(values: pd.Series, lengths: pd.Series) -> pd.Series:
     return output
 
 
+def required_avsl_history(slow_period: int, max_length: int) -> int:
+    """Bars needed for the longest dynamic AVSL window with its slow VWMA warm-up."""
+    return slow_period + max_length - 1
+
+
 def calculate_original_avsl(
     ohlcv: pd.DataFrame,
     fast_period: int | None = None,
@@ -118,7 +123,7 @@ def calculate_original_avsl(
     data = data.replace([np.inf, -np.inf], np.nan)
     data["Volume"] = data["Volume"].where(data["Volume"] > _EPSILON)
 
-    required_history = slow_period + max_length - 1
+    required_history = required_avsl_history(slow_period, max_length)
     if len(data) < required_history:
         return None
 

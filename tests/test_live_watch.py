@@ -4,14 +4,16 @@
 
 import json
 import socket
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import MagicMock
 
 import pytest
 
 import main
 from config import InvestmentConfig, TrendExpansionConfig
+from live_market_data import completed_sessions
 from live_performance_logger import build_buy_signal_rows
+from stock_analysis import UsaStockFinder
 from tests.test_trend_expansion_watch_pool import DAY, scenario
 from trend_expansion.live_watch import combine_watch
 from trend_expansion.watch_pool import build_watch_pool, publish_watch_pool
@@ -145,18 +147,23 @@ def test_real_daily_main_with_expansion_and_rollback(admitted, monkeypatch, enab
     monkeypatch.setattr(main, '_load_previous_tracked_items', lambda _: ['FBRT'])
     metadata = {'exchange': 'NYSE', 'quoteType': 'EQUITY', 'regularMarketPrice': 30, 'volume': 100000}
     monkeypatch.setattr(main, '_fetch_symbol_metadata', lambda _: metadata)
+    as_of = datetime.fromisoformat(f"{DAY}T22:00:00+00:00")
+    sessions = completed_sessions(as_of)
+    monkeypatch.setattr(main, 'UsaStockFinder', lambda symbols, **kwargs: UsaStockFinder(
+        symbols, as_of=as_of, **kwargs,
+    ))
     arrays = {}
     for symbol in ['CORE', 'FBRT', 'MOMO', 'FAIL', 'OLD']:
-        close = np.linspace(10, 30, 260) if symbol != 'FAIL' else np.linspace(30, 10, 260)
+        close = np.linspace(10, 30, len(sessions)) if symbol != 'FAIL' else np.linspace(30, 10, len(sessions))
         if symbol == 'FBRT' and mode == 'pinned':
-            close = np.concatenate([np.linspace(10, 20, 249), np.full(11, 26.0)])
+            close = np.concatenate([np.linspace(10, 20, len(sessions) - 11), np.full(11, 26.0)])
         if symbol == 'FBRT' and mode == 'event':
-            close = np.concatenate([np.linspace(10, 20, 258), [26.0, 26.01]])
+            close = np.concatenate([np.linspace(10, 20, len(sessions) - 2), [26.0, 26.01]])
         for field, values in [('Open', close), ('Close', close), ('High', close*(1.001 if mode == 'pinned' else 1.01)),
                               ('Low', close*(.999 if mode == 'pinned' else .99)),
-                              ('Volume', np.linspace(100000, 200000, 260))]:
+                              ('Volume', np.linspace(100000, 200000, len(sessions)))]:
             arrays[field, symbol] = values
-    frame = pd.DataFrame(arrays, index=pd.bdate_range(end=DAY, periods=260))
+    frame = pd.DataFrame(arrays, index=sessions)
     monkeypatch.setattr('stock_analysis.yf.download', lambda *a, **kw: frame)
     monkeypatch.setattr(main, 'is_in_cooldown', lambda symbol, *_: mode == 'cooldown' and symbol == 'FBRT')
     # Real sell engine's holding persistence and priority have separate full-suite regressions.

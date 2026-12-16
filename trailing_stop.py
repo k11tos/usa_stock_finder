@@ -154,6 +154,13 @@ def get_observed_holding_since(
     return history[0].run_date if history else None
 
 
+def _loaded_closes(finder: Any, symbol: str) -> pd.Series:
+    recent = getattr(finder, "live_sell_history", None)
+    if isinstance(recent, dict):
+        return recent[symbol]["Close"]
+    return finder.stock_data["Close"][symbol]
+
+
 def reconstruct_highest_close(
     finder: Any,
     symbol: str,
@@ -161,7 +168,7 @@ def reconstruct_highest_close(
 ) -> float | None:
     """Return the maximum loaded daily Close on/after an observed holding start."""
     try:
-        closes = finder.stock_data["Close"][symbol]
+        closes = _loaded_closes(finder, symbol)
         index_dates = pd.to_datetime(closes.index, errors="coerce").date
         eligible = pd.to_numeric(closes, errors="coerce")[
             index_dates >= observed_holding_since
@@ -189,7 +196,7 @@ def reconstruct_activated_highest_close(
         return None
     try:
         closes = pd.to_numeric(
-            finder.stock_data["Close"][symbol], errors="coerce"
+            _loaded_closes(finder, symbol), errors="coerce"
         ).dropna()
         closes_by_date = {
             timestamp.date(): float(close)
