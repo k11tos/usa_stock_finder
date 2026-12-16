@@ -21,7 +21,7 @@ from numbers import Real
 from typing import Any, Dict, List
 
 from config import StrategyConfig
-from stock_analysis import UsaStockFinder
+from stock_analysis import PINNED_LOOKBACK_DAYS, UsaStockFinder
 from stop_loss_cooldown import record_stop_loss_event
 from trailing_stop import (
     get_observed_holding_history,
@@ -71,6 +71,7 @@ class SellDecision:
     symbol: str
     reason: SellReason
     quantity: float  # 0이면 매도 안 함, >0이면 매도 수량
+    price: float | None = None  # Valid recent close for an exit with unavailable full-year history.
 
 
 def evaluate_holding_trend_exit(
@@ -117,7 +118,7 @@ def evaluate_sell_decisions(
     holdings: List[dict[str, Any]],
     selected_buy: List[str],
     selected_not_sell: List[str],
-    avsl_signals: Dict[str, bool],
+    avsl_signals: Dict[str, bool | None],
     holding_trend_exit_signals: Dict[str, bool] | None = None,
     *,
     unavailable_history: set[str] | None = None,
@@ -141,11 +142,11 @@ def evaluate_sell_decisions(
             - "avg_price": Average purchase price
         selected_buy (List[str]): List of stocks recommended for buying
         selected_not_sell (List[str]): List of stocks recommended to hold (not sell)
-        avsl_signals (Dict[str, bool]): Dictionary of AVSL sell signals {symbol: bool}
+        avsl_signals: AVSL exit signals. None indicates UNKNOWN.
         holding_trend_exit_signals (Dict[str, bool] | None): Explicit trend-exit
             signals for holdings {symbol: bool}
-        unavailable_history: Symbols with unknown historical data. Only an
-            independent broker quote can support a stop-loss for these holdings.
+        unavailable_history: Symbols with unknown TREND history. Absolute stops
+            use the independent broker quote for these holdings.
         reset_trailing_on_exit (bool): Clear trailing state on a sell decision.
             Live callers defer cleanup until sell sizing confirms a full exit.
 
@@ -165,6 +166,8 @@ def evaluate_sell_decisions(
     trailing_state = load_trailing_state()
     trailing_state_modified = False
     unavailable_symbols = set(getattr(finder, "data_issues", {})) | (unavailable_history or set())
+    sell_history = getattr(finder, "live_sell_history", None)
+    live = isinstance(sell_history, dict)
 
     for holding in holdings:
         symbol = holding.get("symbol", "")
@@ -249,13 +252,22 @@ def evaluate_sell_decisions(
                     holding_price,
                 )
 
-        if history_unavailable:
-            logger.info("%s: OHLCV exits and trailing updates skipped because history is unavailable", symbol)
+        recent = sell_history.get(symbol) if live else None
+        if (live and recent is None) or (not live and history_unavailable):
+            logger.info("%s: OHLCV exits UNKNOWN (latest HLC unavailable)", symbol)
             decisions[symbol] = SellDecision(symbol, SellReason.NONE, 0.0)
             continue
 
+        exit_price = None
+        if history_unavailable:
+            current_price = exit_price = float(recent["Close"].iloc[-1])
+
         # Tier 2: Special Situation Take Profit (price-pinned event gain realization)
-        if StrategyConfig.SPECIAL_SITUATION_TAKE_PROFIT_ENABLED and avg_price > 0 and current_price > 0:
+        pinned_history_valid = not live or len(recent) >= PINNED_LOOKBACK_DAYS + 1
+        if StrategyConfig.SPECIAL_SITUATION_TAKE_PROFIT_ENABLED and not pinned_history_valid:
+            logger.debug("%s: Special Situation UNKNOWN (insufficient recent HLC)", symbol)
+        if (StrategyConfig.SPECIAL_SITUATION_TAKE_PROFIT_ENABLED and pinned_history_valid
+                and avg_price > 0 and current_price > 0):
             profit_pct = (current_price - avg_price) / avg_price
             min_profit_pct = StrategyConfig.SPECIAL_SITUATION_TAKE_PROFIT_MIN_PROFIT_PCT
             is_profit_eligible = profit_pct >= min_profit_pct
@@ -285,11 +297,14 @@ def evaluate_sell_decisions(
                     SellReason.SPECIAL_SITUATION_TAKE_PROFIT.value,
                     quantity,
                 )
-                decisions[symbol] = SellDecision(symbol, SellReason.SPECIAL_SITUATION_TAKE_PROFIT, quantity)
+                decisions[symbol] = SellDecision(symbol, SellReason.SPECIAL_SITUATION_TAKE_PROFIT, quantity, exit_price)
                 continue
 
         # Tier 3: ATR 기반 TRAILING STOP (수익 보호용)
-        if StrategyConfig.TRAILING_ENABLED and avg_price > 0 and current_price > 0:
+        atr_history_valid = not live or len(recent) >= StrategyConfig.TRAILING_ATR_PERIOD + 1
+        if StrategyConfig.TRAILING_ENABLED and not atr_history_valid:
+            logger.debug("%s: ATR Trailing UNKNOWN (insufficient recent HLC)", symbol)
+        if StrategyConfig.TRAILING_ENABLED and atr_history_valid and avg_price > 0 and current_price > 0:
             profit_pct = (current_price - avg_price) / avg_price
             state_entry = trailing_state.get(symbol, {})
             state_missing = symbol not in trailing_state
@@ -475,7 +490,7 @@ def evaluate_sell_decisions(
                             atr_value,
                             quantity,
                         )
-                        decisions[symbol] = SellDecision(symbol, SellReason.TRAILING, quantity)
+                        decisions[symbol] = SellDecision(symbol, SellReason.TRAILING, quantity, exit_price)
                         continue
                 else:
                     if atr_value <= 0:
@@ -512,7 +527,7 @@ def evaluate_sell_decisions(
                 symbol,
                 quantity,
             )
-            decisions[symbol] = SellDecision(symbol, SellReason.AVSL, quantity)
+            decisions[symbol] = SellDecision(symbol, SellReason.AVSL, quantity, exit_price)
             continue
 
         # Tier 5: Trend/Strategy Condition Failure (explicit holding trend-exit only)
@@ -530,7 +545,7 @@ def evaluate_sell_decisions(
             stale_holding,
         )
 
-        if should_exit_trend:
+        if should_exit_trend and not history_unavailable:
             # 쿨다운 이벤트 기록 (손익률 계산)
             trend_loss_pct = (current_price - avg_price) / avg_price if avg_price > 0 and current_price > 0 else None
             record_stop_loss_event(symbol, trend_loss_pct, date.today())

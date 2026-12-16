@@ -908,6 +908,8 @@ def calculate_sell_quantities(
     sell_items: list[str],
     finder: UsaStockFinder,
     current_holdings: list[dict[str, Any]] | None = None,
+    *,
+    exit_prices: dict[str, float] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
     """
     Calculate share quantities to sell for stocks that need to be sold.
@@ -970,7 +972,7 @@ def calculate_sell_quantities(
 
         # 가격 검증: holdings의 current_price와 finder.current_price 비교
         holding_current_price = holding.get("broker_quote_price", holding.get("current_price"))
-        finder_current_price = finder.current_price.get(symbol, 0.0)
+        finder_current_price = (exit_prices or {}).get(symbol, finder.current_price.get(symbol, 0.0))
         avg_price = holding.get("avg_price", 0.0)
         profit_loss_rate = holding.get("profit_loss_rate", 0.0)
 
@@ -1161,7 +1163,7 @@ def _prepare_finder_and_candidates(
         len(analysis_symbols),
     )
 
-    finder = UsaStockFinder(analysis_symbols, live=True)
+    finder = UsaStockFinder(analysis_symbols, live=True, holding_symbols=current_holding_symbols)
     finder.source_pool_by_symbol = {symbol: source_pool_by_symbol[symbol] for symbol in entry_symbols}
     finder.watch_source_counts = source_counts
 
@@ -1351,14 +1353,15 @@ def _evaluate_and_log_sell_decisions(
     entry_symbol_set: set[str],
 ) -> dict[str, SellDecision]:
     """Evaluate holding exits and log their trend evidence."""
-    avsl_signals = finder.check_avsl_sell_signal()
-    avsl_count = sum(1 for v in avsl_signals.values() if v)
-    logger.info("AVSL signal evaluation complete - AVSL=True count: %d", avsl_count)
+    symbols = [holding["symbol"] for holding in current_holdings_detail if holding.get("symbol")]
+    avsl_signals = finder.check_avsl_sell_signal(symbols)
+    avsl_count = sum(1 for signal in avsl_signals.values() if signal)
+    unknown_count = sum(signal is None for signal in avsl_signals.values())
+    logger.info("Holding AVSL evaluation complete - exit=%d unknown=%d", avsl_count, unknown_count)
     holding_trend_diagnostics = finder.get_trend_template_diagnostics(StrategyConfig.MARGIN_RELAXED)
     holding_status = {
-        holding["symbol"]: holding_trend_diagnostics.get(holding["symbol"], {}).get("status", TrendStatus.UNKNOWN)
-        for holding in current_holdings_detail
-        if holding.get("symbol")
+        symbol: holding_trend_diagnostics.get(symbol, {}).get("status", TrendStatus.UNKNOWN)
+        for symbol in symbols
     }
     holding_trend_exit_signals = {symbol: status == TrendStatus.FAIL for symbol, status in holding_status.items()}
     unavailable_history = {
@@ -1415,7 +1418,10 @@ def _evaluate_and_log_sell_decisions(
             holding_info = next((h for h in current_holdings_detail if h.get("symbol") == symbol), None)
             if holding_info:
                 avg_price = holding_info.get("avg_price", 0.0)
-                current_price = finder.current_price.get(symbol, holding_info.get("current_price", 0.0))
+                current_price = decision.price or select_current_price(
+                    finder.current_price.get(symbol),
+                    holding_info.get("broker_quote_price", holding_info.get("current_price")),
+                )
                 profit_loss_rate = holding_info.get("profit_loss_rate", 0.0)
 
                 logger.info(
@@ -1462,7 +1468,8 @@ def _derive_sell_quantities(
         return None
 
     logger.info("매도 수량 계산 시작 - 대상 종목: %s", ", ".join(all_sell_items))
-    sell_quantities = calculate_sell_quantities(all_sell_items, finder, current_holdings_detail)
+    exit_prices = {symbol: decision.price for symbol, decision in sell_decisions.items() if decision.price is not None}
+    sell_quantities = calculate_sell_quantities(all_sell_items, finder, current_holdings_detail, exit_prices=exit_prices)
     if sell_quantities:
         logger.info("매도 수량 계산 완료 - %d개 종목", len(sell_quantities))
         for symbol, sell_info in sell_quantities.items():

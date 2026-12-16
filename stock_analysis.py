@@ -25,10 +25,13 @@ import pandas as pd
 import yfinance as yf
 
 from config import AVSLConfig, DataQualityConfig, StrategyConfig
-from live_market_data import DataIssue, download_live_history
+from live_market_data import DataIssue, HLC, download_live_history, has_avsl_history
 from original_avsl import calculate_original_avsl
 
 logger = logging.getLogger(__name__)
+
+
+PINNED_LOOKBACK_DAYS = 30
 
 
 class TrendStatus(StrEnum):
@@ -52,13 +55,17 @@ class UsaStockFinder:
         current_price (Dict[str, float]): Current closing prices for each symbol
     """
 
-    def __init__(self, symbols: List[str], *, live: bool = False, as_of: datetime | None = None):
+    def __init__(
+        self, symbols: List[str], *, live: bool = False, as_of: datetime | None = None,
+        holding_symbols: list[str] | None = None,
+    ):
         """
         Initialize the UsaStockFinder with stock symbols and fetch historical data.
 
         Args:
             symbols (List[str]): List of stock ticker symbols to analyze
-            live: Require a complete year of validated exchange sessions for live decisions.
+            live: Validate live history against the expected exchange sessions.
+            holding_symbols: Broker-confirmed symbols to collect before other tickers.
             as_of: Override the timezone-aware live evaluation time for reproducibility.
 
         Note:
@@ -66,8 +73,11 @@ class UsaStockFinder:
             - Calculates initial high, low, and current prices for each symbol
         """
         self.data_issues: dict[str, DataIssue] = {}
+        self.live_sell_history: dict[str, pd.DataFrame] | None = None
         if live:
-            self.stock_data, self.data_issues = download_live_history(symbols, as_of or datetime.now(timezone.utc))
+            self.stock_data, self.data_issues, self.live_sell_history = download_live_history(
+                symbols, as_of or datetime.now(timezone.utc), holding_symbols,
+            )
         else:
             self.stock_data = yf.download(symbols, period="1y", interval="1d", auto_adjust=True)
         self.symbols = symbols
@@ -126,6 +136,9 @@ class UsaStockFinder:
         Returns:
             pd.DataFrame | None: DataFrame with High, Low, Close columns, or None if data is invalid
         """
+        recent = getattr(self, "live_sell_history", None)
+        if recent is not None:
+            return recent[symbol].loc[:, list(HLC)] if symbol in recent else None
         try:
             if not self._is_symbol_data_valid(symbol):
                 return None
@@ -248,7 +261,7 @@ class UsaStockFinder:
     def get_special_situation_price_pinned_metrics(
         self,
         symbol: str,
-        lookback_days: int = 30,
+        lookback_days: int = PINNED_LOOKBACK_DAYS,
         post_window_days: int = 10,
         min_gap_up_pct: float = 0.15,
         max_recent_range_pct: float = 0.015,
@@ -414,7 +427,7 @@ class UsaStockFinder:
     def is_special_situation_price_pinned(
         self,
         symbol: str,
-        lookback_days: int = 30,
+        lookback_days: int = PINNED_LOOKBACK_DAYS,
         post_window_days: int = 10,
         min_gap_up_pct: float = 0.15,
         max_recent_range_pct: float = 0.015,
@@ -793,8 +806,12 @@ class UsaStockFinder:
         network APIs. Its latest valid ``original_avsl`` value is the live AVSL
         sell implementation used by ``check_avsl_sell_signal()``.
         """
-        if not AVSLConfig.ENABLED or symbol in getattr(self, "data_issues", {}):
+        if not AVSLConfig.ENABLED:
             return None
+        recent = getattr(self, "live_sell_history", None)
+        if recent is not None:
+            bars = recent.get(symbol)
+            return calculate_original_avsl(bars) if bars is not None and has_avsl_history(bars) else None
 
         try:
             if any(
@@ -835,32 +852,33 @@ class UsaStockFinder:
             logger.debug("Error getting latest AVSL for %s: %s", symbol, str(e))
             return None
 
-    def check_avsl_sell_signal(self) -> Dict[str, bool]:
+    def check_avsl_sell_signal(self, symbols: list[str] | None = None) -> Dict[str, bool | None]:
         """Check for live AVSL sell signals.
 
         Sell signals are based solely on the live original AVSL calculation:
-        ``latest_close < latest_avsl``. Symbols with insufficient or invalid data
-        return ``False``.
+        ``latest_close < latest_avsl``. In live mode unavailable inputs or thresholds
+        return ``None`` (UNKNOWN); offline callers retain the boolean result.
         """
-        result: Dict[str, bool] = {}
+        symbols = self.symbols if symbols is None else symbols
+        if not AVSLConfig.ENABLED:
+            return dict.fromkeys(symbols, False)
+        recent = getattr(self, "live_sell_history", None)
+        unknown = None if recent is not None else False
+        result: Dict[str, bool | None] = {}
         logger.info("AVSL signal evaluation uses original AVSL")
 
-        for symbol in self.symbols:
+        for symbol in symbols:
             try:
                 latest_avsl = self.get_latest_avsl(symbol)
                 if latest_avsl is None:
-                    result[symbol] = False
-                    logger.debug("%s: AVSL calculation failed or insufficient data", symbol)
+                    result[symbol] = unknown
+                    logger.debug("%s: AVSL UNKNOWN (missing valid input or latest indicator)", symbol)
                     continue
 
-                if symbol not in self.stock_data["Close"] or self.stock_data["Close"][symbol].empty:
-                    result[symbol] = False
-                    logger.debug("%s: AVSL signal skipped because close data is unavailable", symbol)
-                    continue
-
-                current_close = float(self.stock_data["Close"][symbol].iloc[-1])
+                source = recent[symbol] if recent is not None else self.stock_data.xs(symbol, axis=1, level=1)
+                current_close = float(source["Close"].iloc[-1])
                 if not np.isfinite(current_close):
-                    result[symbol] = False
+                    result[symbol] = unknown
                     logger.debug("%s: AVSL signal skipped because latest close is non-finite", symbol)
                     continue
 
@@ -876,7 +894,7 @@ class UsaStockFinder:
                 )
 
             except (IndexError, KeyError, AttributeError, TypeError, ValueError) as e:
-                result[symbol] = False
+                result[symbol] = unknown
                 logger.debug("Error checking AVSL signal for %s: %s", symbol, str(e))
 
         return result

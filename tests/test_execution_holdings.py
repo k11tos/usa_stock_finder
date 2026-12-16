@@ -280,7 +280,7 @@ def test_direct_sizing_rejects_a_conflicting_ownership_view(broker_api, caplog):
 def test_trailing_exit_preserves_activation_and_high_for_residual_position(daily_run, monkeypatch, orderable, expected):
     daily_run.evaluator.return_value = DEFAULT
     daily_run.finder.current_price["BLMN"] = 108.0
-    daily_run.finder.check_avsl_sell_signal = lambda: {}
+    daily_run.finder.check_avsl_sell_signal = lambda _symbols: {}
     daily_run.finder.get_trend_template_diagnostics = lambda _: {"BLMN": {"status": TrendStatus.PASS}}
     daily_run.finder.is_special_situation_price_pinned = lambda _: False
     daily_run.finder.get_atr = lambda *_: 2.0

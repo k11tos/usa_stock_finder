@@ -11,7 +11,9 @@ Configuration Categories:
     - AVSL Parameters: Original deterministic OHLCV-based AVSL settings
 """
 
+import math
 import os
+from threading import TIMEOUT_MAX
 from typing import Any
 
 from dotenv import load_dotenv
@@ -225,9 +227,9 @@ class DataQualityConfig:
     """Data quality and validation parameters."""
 
     # Live batch wall-clock budgets and yfinance request limits.
-    OHLCV_INITIAL_BUDGET_SECONDS = 30
-    OHLCV_RETRY_BUDGET_SECONDS = 15
-    OHLCV_REQUEST_TIMEOUT_SECONDS = 4
+    OHLCV_INITIAL_BUDGET_SECONDS = 180
+    OHLCV_RETRY_BUDGET_SECONDS = 60
+    OHLCV_REQUEST_TIMEOUT_SECONDS = 8
     OHLCV_DOWNLOAD_WORKERS = 4
     OHLCV_DOWNLOAD_BATCH_SIZE = 4
 
@@ -239,6 +241,20 @@ class DataQualityConfig:
 
     # Minimum price threshold (to avoid zero division)
     MIN_PRICE_THRESHOLD = float(os.getenv("MIN_PRICE_THRESHOLD", "0.01"))  # $0.01
+
+    @classmethod
+    def ohlcv_timeouts(cls) -> tuple[float, float, float]:
+        """Read and validate live collection limits after runtime environment loading."""
+        values = []
+        for name in ("OHLCV_INITIAL_BUDGET_SECONDS", "OHLCV_RETRY_BUDGET_SECONDS", "OHLCV_REQUEST_TIMEOUT_SECONDS"):
+            try:
+                value = float(os.getenv(name, str(getattr(cls, name))))
+            except ValueError as exc:
+                raise ConfigError(f"{name} must be a positive finite number of seconds") from exc
+            if not math.isfinite(value) or not 0 < value <= TIMEOUT_MAX:
+                raise ConfigError(f"{name} must be positive and at most {TIMEOUT_MAX:g} seconds")
+            values.append(value)
+        return tuple(values)
 
 
 class APIConfig:

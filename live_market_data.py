@@ -18,11 +18,13 @@ from pandas.tseries.holiday import (
 from pandas.tseries.offsets import CustomBusinessDay
 import yfinance as yf
 
-from config import DataQualityConfig, StrategyConfig
+from config import AVSLConfig, DataQualityConfig, StrategyConfig
+from original_avsl import required_avsl_history
 
 logger = logging.getLogger(__name__)
 NEW_YORK = ZoneInfo("America/New_York")
 OHLCV = ("Open", "High", "Low", "Close", "Volume")
+HLC = ("High", "Low", "Close")
 
 
 class USEquityHolidays(AbstractHolidayCalendar):
@@ -79,48 +81,93 @@ def _minimum_indicator_rows() -> int:
     return max(
         StrategyConfig.MA_50_DAYS, StrategyConfig.MA_150_DAYS,
         StrategyConfig.MA_200_DAYS + StrategyConfig.MA_INCREASE_CHECK_DAYS - 1,
-        StrategyConfig.MA_200_DAYS, StrategyConfig.TRAILING_ATR_PERIOD + 1, 31,
+        StrategyConfig.MA_200_DAYS,
     )
+
+
+def _session_history(
+    batch: pd.DataFrame, symbol: str, sessions: pd.DatetimeIndex,
+) -> tuple[pd.DataFrame | None, str | None]:
+    """Extract local session labels before applying indicator-specific rules."""
+    if batch.empty or batch.columns.nlevels != 2 or symbol not in batch.columns.get_level_values(1):
+        return None, "missing_symbol"
+    bars = batch.xs(symbol, axis=1, level=1)
+    if not isinstance(bars.index, pd.DatetimeIndex) or bars.index.hasnans:
+        return None, "invalid_dates"
+    if not bars.columns.is_unique:
+        return None, "invalid_columns"
+    # Daily timestamps label local session dates, even in a tz-aware frame.
+    bars = bars.copy()
+    bars.index = bars.index.tz_localize(None).normalize()
+    in_window = bars.loc[(bars.index >= sessions[0]) & (bars.index <= sessions[-1])]
+    on_session = in_window.index.isin(sessions)
+    if in_window.loc[~on_session].notna().any(axis=None):
+        return None, "unexpected_session_date"
+    return in_window.loc[on_session], None
 
 
 def validate_symbol_history(
     batch: pd.DataFrame, symbol: str, sessions: pd.DatetimeIndex,
 ) -> tuple[pd.DataFrame | None, DataIssue | None]:
-    """Return complete, aligned numeric bars or one actionable rejection reason."""
-    bars = None
+    """Return complete OHLCV bars for the 52-week entry and TREND rules."""
+    bars, issue, _ = _validate_history(batch, symbol, sessions)
+    return bars, issue
+
+
+def _validate_history(
+    batch: pd.DataFrame, symbol: str, sessions: pd.DatetimeIndex,
+) -> tuple[pd.DataFrame | None, DataIssue | None, pd.DataFrame | None]:
+    bars, reason = _session_history(batch, symbol, sessions)
     observed = pd.DatetimeIndex([])
-    reason = "missing_symbol"
-    if (
-        not batch.empty
-        and batch.columns.nlevels == 2
-        and symbol in batch.columns.get_level_values(1)
-    ):
-        bars = batch.xs(symbol, axis=1, level=1)
-        if not isinstance(bars.index, pd.DatetimeIndex) or bars.index.hasnans:
-            reason = "invalid_dates"
-        elif not bars.columns.is_unique or not set(OHLCV).issubset(bars.columns):
+    recent = None
+    if bars is not None:
+        observed = bars.dropna(how="all").index.unique()
+        recent = _recent_sell_history(bars, sessions)
+        if not set(OHLCV).issubset(bars.columns):
             reason = "invalid_columns"
         else:
-            # yfinance daily timestamps label local session dates. Preserve those
-            # labels when removing provider timezone information.
-            bars = bars.loc[:, list(OHLCV)].copy()
-            bars.index = bars.index.tz_localize(None).normalize()
-            in_window = bars.loc[(bars.index >= sessions[0]) & (bars.index <= sessions[-1])]
-            on_session = in_window.index.isin(sessions)
-            bars = in_window.loc[on_session]
-            observed = bars.dropna(how="all").index.unique()
-            if in_window.loc[~on_session].notna().any(axis=None):
-                reason = "unexpected_session_date"
-            else:
-                reason = _history_issue(bars, observed, sessions)
+            bars = bars.loc[:, list(OHLCV)]
+            reason = _history_issue(bars, observed, sessions)
             if reason is None:
-                return bars.reindex(sessions).astype(float), None
+                return bars.reindex(sessions).astype(float), None, recent
 
     return None, DataIssue(
         reason, sessions[-1].date().isoformat(),
         observed.max().date().isoformat() if len(observed) else None, len(observed), len(sessions),
-    )
+    ), recent
 
+
+def _recent_sell_history(bars: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.DataFrame | None:
+    """Return the contiguous valid HLC suffix ending at the latest expected session."""
+    if not set(HLC).issubset(bars.columns):
+        return None
+    # An ambiguous date breaks coverage. Never silently pick one duplicate bar.
+    aligned = bars.loc[~bars.index.duplicated(keep=False)].reindex(
+        index=sessions, columns=[*HLC, "Volume"],
+    ).apply(pd.to_numeric, errors="coerce")
+    high, low, close, volume = aligned.to_numpy(dtype=float).T
+    prices = np.array([high, low, close])
+    valid = (
+        np.isfinite(prices).all(axis=0) & (prices > 0).all(axis=0)
+        & (high >= close) & (close >= low) & (high <= float_info.max / len(sessions))
+    )
+    if not valid[-1]:
+        return None
+    bad_rows = np.flatnonzero(~valid)
+    start = bad_rows[-1] + 1 if bad_rows.size else 0
+    aligned["Volume"] = aligned["Volume"].where(np.isfinite(volume) & (volume >= 0))
+    return aligned.iloc[start:]
+
+
+def has_avsl_history(bars: pd.DataFrame) -> bool:
+    required = required_avsl_history(AVSLConfig.SLOW_PERIOD, AVSLConfig.MAX_LENGTH)
+    slow = AVSLConfig.SLOW_PERIOD
+    return slow > 0 and len(bars) >= required and bool(bars["Volume"].tail(slow).gt(0).all())
+
+
+def _sell_coverage(bars: pd.DataFrame) -> tuple[bool, int]:
+    # Prefer usable AVSL volume for a retry when it preserves HLC coverage.
+    return has_avsl_history(bars), len(bars)
 
 def _history_issue(bars: pd.DataFrame, observed: pd.DatetimeIndex, sessions: pd.DatetimeIndex) -> str | None:
     if observed.empty:
@@ -161,7 +208,7 @@ def _value_issue(bars: pd.DataFrame) -> str | None:
 
 
 def _download_batches(
-    symbols: list[str], sessions: pd.DatetimeIndex, budget: float,
+    symbols: list[str], sessions: pd.DatetimeIndex, deadline: float, request_timeout: float,
 ) -> tuple[dict[str, pd.DataFrame], bool]:
     """Download small batches with a shared deadline and retain completed batches."""
     width = DataQualityConfig.OHLCV_DOWNLOAD_BATCH_SIZE
@@ -170,7 +217,6 @@ def _download_batches(
     results = Queue()
     for group in groups:
         jobs.put(group)
-    deadline = monotonic() + budget
 
     def download() -> None:
         while monotonic() < deadline:
@@ -183,7 +229,7 @@ def _download_batches(
                     group, start=sessions[0].date().isoformat(),
                     end=(sessions[-1] + pd.Timedelta(days=1)).date().isoformat(),
                     interval="1d", auto_adjust=True, progress=False, keepna=True,
-                    threads=False, timeout=DataQualityConfig.OHLCV_REQUEST_TIMEOUT_SECONDS,
+                    threads=False, timeout=min(request_timeout, max(0.001, deadline - monotonic())),
                 )
             except Exception as exc:
                 logger.warning("OHLCV provider download failed (%s)", type(exc).__name__)
@@ -200,33 +246,61 @@ def _download_batches(
         try:
             group, batch = results.get(timeout=max(0, deadline - monotonic()))
         except Empty:
-            logger.warning("OHLCV batch deadline reached (%.0fs, %d pending symbols)",
-                           budget, len(symbols) - len(completed))
             return completed, True
         completed.update(dict.fromkeys(group, batch))
     return completed, False
 
 
-def download_live_history(
-    symbols: list[str], as_of: datetime,
-) -> tuple[pd.DataFrame, dict[str, DataIssue]]:
-    """Try one batch and at most one recovery batch containing unresolved symbols."""
-    if not symbols:
-        return pd.DataFrame(), {}
+def _collect_phase(
+    pending: list[str], holdings: set[str], sessions: pd.DatetimeIndex, budget: float, request_timeout: float,
+) -> tuple[dict[str, pd.DataFrame], bool]:
+    started = monotonic()
+    deadline = started + budget
+    batches, timed_out = _download_batches(
+        [symbol for symbol in pending if symbol in holdings], sessions, deadline, request_timeout,
+    )
+    if not timed_out:
+        candidates, timed_out = _download_batches(
+            [symbol for symbol in pending if symbol not in holdings], sessions, deadline, request_timeout,
+        )
+        batches.update(candidates)
+    logger.info("OHLCV collection elapsed=%.2fs budget=%.2fs returned=%d/%d timeout=%s",
+                monotonic() - started, budget, len(batches), len(pending), timed_out)
+    if timed_out:
+        logger.warning("OHLCV batch deadline reached (%d pending symbols)", len(pending) - len(batches))
+    return batches, timed_out
 
+
+def download_live_history(
+    symbols: list[str], as_of: datetime, holding_symbols: list[str] | None = None,
+) -> tuple[pd.DataFrame, dict[str, DataIssue], dict[str, pd.DataFrame]]:
+    """Collect holdings first, then other symbols, under the same per-attempt deadline."""
+    initial, retry, request = DataQualityConfig.ohlcv_timeouts()
+    if not symbols:
+        return pd.DataFrame(), {}, {}
+
+    started = monotonic()
     sessions = completed_sessions(as_of)
     pending = list(dict.fromkeys(symbols))
+    holdings = set(holding_symbols or ())
     valid = {}
     issues = {}
-    for budget in (DataQualityConfig.OHLCV_INITIAL_BUDGET_SECONDS, DataQualityConfig.OHLCV_RETRY_BUDGET_SECONDS):
-        batches, timed_out = _download_batches(pending, sessions, budget)
+    recent = {}
+    for budget in (initial, retry):
+        batches, timed_out = _collect_phase(pending, holdings, sessions, budget, request)
         for symbol in pending:
             if symbol not in batches:
                 if symbol not in issues:
                     issues[symbol] = DataIssue("download_timeout", sessions[-1].date().isoformat(),
                                                None, 0, len(sessions))
                 continue
-            bars, issue = validate_symbol_history(batches[symbol], symbol, sessions)
+            bars, issue, sell_bars = _validate_history(batches[symbol], symbol, sessions)
+            if sell_bars is not None:
+                previous = recent.get(symbol)
+                if previous is None or (
+                    len(sell_bars) >= len(previous) and _sell_coverage(sell_bars) >= _sell_coverage(previous)
+                ) or issue is None:
+                    recent[symbol] = sell_bars
             if issue is None:
                 valid[symbol] = bars
                 issues.pop(symbol, None)
@@ -243,7 +317,11 @@ def download_live_history(
             "OHLCV unavailable %s reason=%s coverage=%d/%d expected=%s observed=%s",
             symbol, issue.reason, issue.observed_rows, issue.required_rows, issue.expected_date, issue.observed_date,
         )
+    logger.info(
+        "OHLCV validation elapsed=%.2fs trend_valid=%d/%d (%.1f%%) holdings_trend_valid=%d/%d "
+        "holdings_latest_hlc=%d/%d",
+        monotonic() - started, len(valid), len(symbols), 100 * len(valid) / len(symbols),
+        len(holdings & valid.keys()), len(holdings), len(holdings & recent.keys()), len(holdings),
+    )
     result = pd.concat(valid, axis=1).swaplevel(axis=1) if valid else pd.DataFrame(index=sessions)
-    # Keep the established field/ticker batch shape. NaN placeholders cannot
-    # take part in live calculations or supply a price.
-    return result.reindex(columns=pd.MultiIndex.from_product([OHLCV, symbols])), issues
+    return result.reindex(columns=pd.MultiIndex.from_product([OHLCV, symbols])), issues, recent

@@ -12,13 +12,14 @@ import pandas as pd
 import pytest
 
 import main
-from config import AVSLConfig, DataQualityConfig, StrategyConfig, TrendExpansionConfig
+from config import AVSLConfig, ConfigError, DataQualityConfig, StrategyConfig, TrendExpansionConfig
 from live_market_data import completed_sessions, validate_symbol_history
+from original_avsl import required_avsl_history
 from sell_signals import SellReason, select_current_price
 from stock_analysis import TrendStatus, UsaStockFinder
 from stock_operations import StockSnapshot, _holding_detail  # pylint: disable=protected-access
 from stop_loss_cooldown import STOP_LOSS_LOG_PATH, save_stop_loss_log
-from trailing_stop import load_trailing_state, save_trailing_state
+from trailing_stop import ObservedHoldingSnapshot, load_trailing_state, save_trailing_state
 
 AS_OF = datetime(2026, 12, 16, 8, tzinfo=timezone.utc)
 
@@ -204,7 +205,7 @@ def daily(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main, "_load_and_validate_runtime_prerequisites", lambda: True)
     monkeypatch.setattr(
-        main, "UsaStockFinder", lambda symbols, *, live: UsaStockFinder(symbols, live=live, as_of=AS_OF),
+        main, "UsaStockFinder", lambda symbols, **kwargs: UsaStockFinder(symbols, as_of=AS_OF, **kwargs),
     )
     monkeypatch.setattr(TrendExpansionConfig, "ENABLED", False)
     monkeypatch.setattr(main, "_filter_entry_symbols_by_exchange", lambda symbols: symbols)
@@ -222,8 +223,12 @@ def daily(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_sum_expected_sell_proceeds", sell_summary)
 
     def run(histories, holding_prices, entries, cash=1000.0):
-        (tmp_path / "portfolio").mkdir()
-        (tmp_path / "portfolio/portfolio.csv").write_text("\n".join(entries) + "\n", encoding="utf-8")
+        run_path = tmp_path / str(report.call_count)
+        (run_path / "portfolio").mkdir(parents=True)
+        monkeypatch.chdir(run_path)
+        downloader.reset_mock()
+        sell_summary.reset_mock()
+        (run_path / "portfolio/portfolio.csv").write_text("symbol\n" + "\n".join(entries) + "\n", encoding="utf-8")
         holdings = [
             _holding_detail(
                 {"avg_unpr3": cost, "ovrs_now_pric1": quote}, symbol, quantity=2.0, orderable=2.0,
@@ -240,14 +245,14 @@ def daily(monkeypatch, tmp_path):
         save_stop_loss_log(cooldown)
         main.main()
 
-        signals = tmp_path / "data/live/trade_signals.csv"
+        signals = run_path / "data/live/trade_signals.csv"
         with signals.open(encoding="utf-8", newline="") if signals.exists() else StringIO() as source:
             rows = list(csv.DictReader(source))
         return {
             "trades": rows, "message": report.call_args.args[0],
-            "tracking": json.loads((tmp_path / "data/data.json").read_text(encoding="utf-8")),
+            "tracking": json.loads((run_path / "data/data.json").read_text(encoding="utf-8")),
             "state": load_trailing_state(),
-            "cooldown": json.loads((tmp_path / STOP_LOSS_LOG_PATH).read_text(encoding="utf-8")),
+            "cooldown": json.loads((run_path / STOP_LOSS_LOG_PATH).read_text(encoding="utf-8")),
             "original_state": state, "original_cooldown": cooldown,
             "sell_summary": sell_summary, "downloads": downloader.call_args_list,
         }
@@ -269,7 +274,9 @@ def test_all_nan_batch_warns_and_preserves_holdings_and_state(daily, bars, caplo
     assert "최종 매수 후보: 0" not in result["message"]
     assert "매도 신호" not in result["message"]
     assert "reason=no_observations coverage=0/" in caplog.text
-    assert len(result["downloads"]) == 2
+    assert [call.args[0] for call in result["downloads"]] == [
+        ["HELD", "OTHER"], ["ENTRY"], ["HELD", "OTHER"], ["ENTRY"],
+    ]
 
 
 def test_partial_batch_keeps_valid_entry_without_false_sell_proceeds(daily, bars):
@@ -315,3 +322,124 @@ def test_unknown_history_preserves_independent_stop_and_rejects_invalid_quote(da
     assert result["state"] == {"HOLD": result["original_state"]["HOLD"]}
     assert set(result["cooldown"]) == {"STOP", "OLDER"}
     assert "OHLCV" in result["message"] and "절대 손절" in result["message"]
+
+
+def test_timeouts_have_pi_defaults_and_accept_environment_overrides(monkeypatch):
+    names = ("OHLCV_INITIAL_BUDGET_SECONDS", "OHLCV_RETRY_BUDGET_SECONDS", "OHLCV_REQUEST_TIMEOUT_SECONDS")
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    assert DataQualityConfig.ohlcv_timeouts() == (180, 60, 8)
+    for name, value in zip(names, ("240", "75.5", "12")):
+        monkeypatch.setenv(name, value)
+    assert DataQualityConfig.ohlcv_timeouts() == (240, 75.5, 12)
+
+
+@pytest.mark.parametrize("name", [
+    "OHLCV_INITIAL_BUDGET_SECONDS", "OHLCV_RETRY_BUDGET_SECONDS", "OHLCV_REQUEST_TIMEOUT_SECONDS",
+])
+@pytest.mark.parametrize("bad", ["", "nan", "inf", "-5", "0", "abc"])
+def test_invalid_timeout_values_fail_configuration(monkeypatch, name, bad):
+    monkeypatch.setenv(name, bad)
+    with pytest.raises(ConfigError, match=name):
+        DataQualityConfig.ohlcv_timeouts()
+
+
+def test_holdings_complete_before_candidate_requests_in_100_symbol_timeout(bars, monkeypatch, caplog):
+    candidates = [f"C{i:03}" for i in range(96)]
+    holdings = [f"H{i:03}" for i in range(4)]
+    symbols = candidates + holdings
+    holding_complete, blocked, release = Event(), Event(), Event()
+    provider_data = batch(**dict.fromkeys(symbols, bars))
+
+    def provider(group, **_kwargs):
+        if group == holdings:
+            holding_complete.set()
+        else:
+            assert holding_complete.is_set()
+            if candidates[0] in group:
+                blocked.set()
+                release.wait(5)
+        return provider_data
+
+    mock = Mock(side_effect=provider)
+    monkeypatch.setattr("yfinance.download", mock)
+    monkeypatch.setenv("OHLCV_INITIAL_BUDGET_SECONDS", "0.8")
+    try:
+        with caplog.at_level("INFO"):
+            finder = UsaStockFinder(symbols, live=True, as_of=AS_OF, holding_symbols=holdings)
+        assert mock.call_args_list[0].args[0] == holdings
+        assert blocked.is_set()
+        assert set(holdings).isdisjoint(finder.data_issues)
+        assert finder.data_issues["C000"].reason == "download_timeout"
+        assert "holdings_trend_valid=4/4" in caplog.text
+        assert "elapsed=" in caplog.text
+        assert finder.symbols == symbols
+    finally:
+        release.set()
+
+
+def test_priority_change_preserves_entry_order_and_cash_constrained_sizing(daily, bars, monkeypatch):
+    histories = dict.fromkeys(["FIRST", "HELD", "SECOND"], bars)
+    picked = ["FIRST", "HELD", "SECOND"]
+    held = {"HELD": (39, 40)}
+    prioritized = daily(histories, held, picked, cash=110.0)
+    from live_market_data import _collect_phase  # pylint: disable=protected-access
+    monkeypatch.setattr("live_market_data._collect_phase", lambda names, _holdings, *args: _collect_phase(
+        names, set(), *args,
+    ))
+    previous = daily(histories, held, picked, cash=110.0)
+    assert prioritized["downloads"][0].args[0] == ["HELD"]
+    assert previous["downloads"][0].args[0] == picked
+    def sized_rows(result):
+        return [(row["symbol"], float(row["quantity"]), float(row["amount"])) for row in result["trades"]]
+
+    assert sized_rows(prioritized) == sized_rows(previous) == [("FIRST", 2.0, 80.0)]
+
+
+def _latest_drop(bars, close):
+    result = bars.copy()
+    result.loc[result.index[-1], ["Open", "High", "Low", "Close"]] = [close, close + 0.1, close - 0.1, close]
+    return result
+
+
+def test_old_missing_history_allows_atr_exit_and_uses_validated_close(daily, bars, monkeypatch):
+    valid_recent = _latest_drop(bars.tail(45), 26)
+    segment = ObservedHoldingSnapshot(valid_recent.index[0].date(), 2.0, 25.0, "held-segment")
+    monkeypatch.setattr("sell_signals.get_observed_holding_history", lambda _: [segment])
+    monkeypatch.setattr(StrategyConfig, "TRAILING_ENABLED", True)
+    monkeypatch.setattr(StrategyConfig, "TRAILING_ATR_PERIOD", 20)
+    monkeypatch.setattr(AVSLConfig, "ENABLED", False)
+    result = daily({"HELD": valid_recent}, {"HELD": (25, 30)}, ["HELD"])
+    assert [(row["reason"], float(row["price"])) for row in result["trades"]] == [(SellReason.TRAILING, 26.0)]
+    assert result["tracking"] == []
+    assert "OHLCV" in result["message"]
+
+
+def test_trailing_unknown_does_not_rewrite_state_when_atr_preceding_close_is_missing(daily, bars, monkeypatch):
+    monkeypatch.setattr(StrategyConfig, "TRAILING_ENABLED", True)
+    monkeypatch.setattr(StrategyConfig, "TRAILING_ATR_PERIOD", 20)
+    short = _latest_drop(bars.tail(20), 26)
+    result = daily({"HELD": short}, {"HELD": (10, 30)}, ["HELD"])
+    assert result["trades"] == []
+    assert result["state"] == result["original_state"]
+    assert result["cooldown"] == result["original_cooldown"]
+
+
+@pytest.mark.parametrize(("rows", "volume_gap", "exits"), [(68, False, False), (69, True, False), (69, False, True)])
+def test_avsl_only_exits_when_its_own_recent_window_is_valid(daily, bars, monkeypatch, rows, volume_gap, exits):
+    monkeypatch.setattr(StrategyConfig, "TRAILING_ENABLED", False)
+    monkeypatch.setattr(AVSLConfig, "ENABLED", True)
+    monkeypatch.setattr(AVSLConfig, "SLOW_PERIOD", 20)
+    monkeypatch.setattr(AVSLConfig, "MAX_LENGTH", 50)
+    assert required_avsl_history(AVSLConfig.SLOW_PERIOD, AVSLConfig.MAX_LENGTH) == 69
+    recent = bars.tail(rows).copy()
+    recent.loc[:, ["Open", "High", "Low", "Close", "Volume"]] = [40.0, 40.5, 39.5, 40.0, 10000.0]
+    # The last three low-volume sessions put the latest close below original AVSL.
+    recent.iloc[-3:] = [40.0, 100.0, 26.0, 26.0, 1.0]
+    if volume_gap:
+        recent.loc[recent.index[-2], "Volume"] = np.nan
+    result = daily({"HELD": recent}, {"HELD": (34, 37)}, ["HELD"])
+    assert [(row["reason"], float(row["price"])) for row in result["trades"]] == (
+        [(SellReason.AVSL, 26.0)] if exits else []
+    )
+    assert result["tracking"] == ([] if exits else ["HELD"])

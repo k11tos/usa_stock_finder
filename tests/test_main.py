@@ -1388,7 +1388,9 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             mock_validate.assert_called_once()
             mock_fetch_holdings.assert_called_once()
             mock_read_csv.assert_called_once()
-            mock_finder_cls.assert_called_once_with(["AAPL", "MSFT", "TSLA"], live=True)
+            mock_finder_cls.assert_called_once_with(
+                ["AAPL", "MSFT", "TSLA"], live=True, holding_symbols=["AAPL", "TSLA"],
+            )
             mock_calculate_correlations.assert_called_once_with(mock_finder)
             mock_select_stocks.assert_called_once()
             mock_evaluate_sell.assert_called_once()
@@ -1743,7 +1745,9 @@ class TestMainOrchestrationSmoke(unittest.TestCase):
             self.assertEqual(funnel_stage_counts["initial_input_symbols"], 2)
             self.assertEqual(entry_symbol_set, {"AAPL", "MSFT"})
             mock_read_csv.assert_called_once()
-            mock_finder_cls.assert_called_once_with(["AAPL", "MSFT", "TSLA"], live=True)
+            mock_finder_cls.assert_called_once_with(
+                ["AAPL", "MSFT", "TSLA"], live=True, holding_symbols=["TSLA"],
+            )
 
 
     def test_prepare_finder_candidates_attaches_core_quant_source_pool(self):
