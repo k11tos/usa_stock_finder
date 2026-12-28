@@ -13,7 +13,7 @@ import pytest
 
 import main
 from config import AVSLConfig, ConfigError, DataQualityConfig, StrategyConfig, TrendExpansionConfig
-from live_market_data import completed_sessions, validate_symbol_history
+from live_market_data import HLC, completed_sessions, download_live_history, has_avsl_history, validate_symbol_history
 from original_avsl import required_avsl_history
 from sell_signals import SellReason, select_current_price
 from stock_analysis import TrendStatus, UsaStockFinder
@@ -42,6 +42,103 @@ def trend(symbol, history, monkeypatch):
     monkeypatch.setattr("yfinance.download", Mock(return_value=batch(**{symbol: history})))
     finder = UsaStockFinder([symbol], live=True, as_of=AS_OF)
     return finder.get_trend_template_diagnostics(0.0)[symbol]
+
+
+def test_kmda_adjusted_low_one_ulp_is_corrected_in_both_histories(monkeypatch):
+    as_of = datetime(2026, 12, 28, 8, tzinfo=timezone.utc)
+    sessions = completed_sessions(as_of)
+    price = np.linspace(7, 10, len(sessions))
+    history = pd.DataFrame({
+        "Open": price, "High": price * 1.01, "Low": price * 0.99, "Close": price,
+        "Volume": np.linspace(1000, 10000, len(sessions)),
+    }, index=sessions)
+    assert len(sessions) == 251
+    date = pd.Timestamp("2026-05-05")
+    history.loc[date] = [7.9616721690394332, 8.0001808226573328, 7.9039087295532235, 7.9039087295532227, 23200]
+    assert history.at[date, "Low"] == np.nextafter(history.at[date, "Close"], np.inf)
+    provider_data = batch(KMDA=history)
+    before = provider_data.copy(deep=True)
+    download = Mock(return_value=provider_data)
+    monkeypatch.setattr("yfinance.download", download)
+
+    validated, issues, recent = download_live_history(["KMDA"], as_of, holding_symbols=["KMDA"])
+
+    assert not issues
+    expected = history.copy()
+    expected.at[date, "Low"] = history.at[date, "Close"]
+    pd.testing.assert_frame_equal(validated.xs("KMDA", axis=1, level=1), expected, check_exact=True)
+    pd.testing.assert_frame_equal(recent["KMDA"], expected.loc[:, [*HLC, "Volume"]], check_exact=True)
+    pd.testing.assert_frame_equal(provider_data, before, check_exact=True)
+    download.assert_called_once()
+
+
+@pytest.mark.parametrize("steps", [0, 1, 2])
+@pytest.mark.parametrize("price", [np.finfo(float).tiny, 32.0, 1e300])
+@pytest.mark.parametrize("endpoint", ["Open", "Close"])
+@pytest.mark.parametrize("boundary", ["High", "Low"])
+def test_ohlc_boundary_repairs_only_one_impossible_step(bars, boundary, endpoint, price, steps):
+    date = bars.index[-1]
+    high_boundary = boundary == "High"
+    other_endpoint = "Close" if endpoint == "Open" else "Open"
+    bars.loc[date, ["Low", "High", other_endpoint, endpoint]] = [
+        price * 0.5, price * 1.5, price * (0.75 if high_boundary else 1.25), price,
+    ]
+    incorrect = price
+    with np.errstate(under="ignore"):
+        for _ in range(steps):
+            incorrect = np.nextafter(incorrect, 0.0 if high_boundary else np.inf)
+    bars.at[date, boundary] = incorrect
+    provider_data = batch(TEST=bars)
+    before = provider_data.copy(deep=True)
+
+    validated, issue = validate_symbol_history(provider_data, "TEST", bars.index)
+
+    if steps == 2:
+        assert validated is None
+        assert issue.reason == "inconsistent_ohlc"
+    else:
+        assert issue is None
+        expected = bars.copy()
+        expected.at[date, boundary] = price
+        pd.testing.assert_frame_equal(validated, expected, check_exact=True)
+    pd.testing.assert_frame_equal(provider_data, before, check_exact=True)
+
+
+@pytest.mark.parametrize("missing_columns", [False, True])
+def test_recent_hlc_repairs_suffix_without_using_open_or_volume(bars, monkeypatch, missing_columns):
+    invalid, penultimate, latest = bars.index[[-81, -2, -1]]
+    bars.at[invalid, "Low"] = np.nextafter(np.nextafter(bars.at[invalid, "Close"], np.inf), np.inf)
+    bars.at[penultimate, "Low"] = np.nextafter(bars.at[penultimate, "Close"], np.inf)
+    bars.at[latest, "High"] = np.nextafter(bars.at[latest, "Close"], 0.0)
+    if missing_columns:
+        bars = bars.drop(columns=["Open", "Volume"])
+    else:
+        bars.loc[:, ["Open", "Volume"]] = [0.0, -1.0]
+    provider_data = batch(TEST=bars)
+    before = provider_data.copy(deep=True)
+    monkeypatch.setattr("yfinance.download", Mock(return_value=provider_data))
+
+    _, issues, recent = download_live_history(["TEST"], AS_OF)
+
+    assert issues["TEST"].reason == ("invalid_columns" if missing_columns else "invalid_ohlc")
+    expected = bars.loc[:, list(HLC)].tail(80).copy()
+    expected.at[penultimate, "Low"] = expected.at[penultimate, "Close"]
+    expected.at[latest, "High"] = expected.at[latest, "Close"]
+    expected["Volume"] = np.nan
+    pd.testing.assert_frame_equal(recent["TEST"], expected, check_exact=True)
+    assert not has_avsl_history(recent["TEST"])
+    pd.testing.assert_frame_equal(provider_data, before, check_exact=True)
+
+
+@pytest.mark.parametrize("bad_high", [0.0, np.inf, np.nextafter(np.nextafter(40.0, 0.0), 0.0)])
+def test_invalid_latest_hlc_blocks_recent_history(bars, monkeypatch, bad_high):
+    bars.at[bars.index[-1], "High"] = bad_high
+    monkeypatch.setattr("yfinance.download", Mock(return_value=batch(TEST=bars)))
+
+    _, issues, recent = download_live_history(["TEST"], AS_OF)
+
+    assert "TEST" in issues
+    assert "TEST" not in recent
 
 
 @pytest.mark.parametrize(("as_of", "expected"), [
@@ -290,6 +387,21 @@ def test_partial_batch_keeps_valid_entry_without_false_sell_proceeds(daily, bars
     assert result["cooldown"] == result["original_cooldown"]
     assert "OHLCV" in result["message"] and "신규 매수: UP" in result["message"]
     assert "매도 신호" not in result["message"]
+
+
+def test_only_one_ulp_entry_can_reach_sizing(daily, bars):
+    latest = bars.index[-1]
+    bars.at[latest, "Low"] = np.nextafter(bars.at[latest, "Close"], np.inf)
+    invalid = bars.copy()
+    invalid.at[latest, "Low"] = np.nextafter(bars.at[latest, "Low"], np.inf)
+
+    result = daily({"ROUNDED": bars, "INVALID": invalid}, {}, ["ROUNDED", "INVALID"], cash=110.0)
+
+    assert [(row["side"], row["symbol"], int(row["quantity"])) for row in result["trades"]] == [
+        ("BUY", "ROUNDED", 2),
+    ]
+    assert [call.args[0] for call in result["downloads"]] == [["ROUNDED", "INVALID"], ["INVALID"]]
+    assert "신규 매수: ROUNDED" in result["message"]
 
 
 def test_genuine_broad_decline_can_exit_all_evaluated_holdings(daily, bars, monkeypatch):

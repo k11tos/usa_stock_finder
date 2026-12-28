@@ -127,14 +127,30 @@ def _validate_history(
             reason = "invalid_columns"
         else:
             bars = bars.loc[:, list(OHLCV)]
-            reason = _history_issue(bars, observed, sessions)
+            reason = _coverage_issue(bars, observed, sessions)
             if reason is None:
-                return bars.reindex(sessions).astype(float), None, recent
+                normalized, reason = _validate_values(bars.reindex(sessions))
+                if reason is None:
+                    return normalized, None, recent
 
     return None, DataIssue(
         reason, sessions[-1].date().isoformat(),
         observed.max().date().isoformat() if len(observed) else None, len(observed), len(sessions),
     ), recent
+
+
+def _boundary_artifacts(
+    high: np.ndarray, low: np.ndarray, upper: np.ndarray, lower: np.ndarray, valid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find impossible High/Low values exactly one float from their positive bounds."""
+    # For positive prices, stepping toward zero moves down one representable
+    # float. Compare High to the step below its bound and Low to the step
+    # above its bound (by stepping down from Low). This also avoids overflow
+    # at the largest finite float. Subnormal steps can signal underflow.
+    with np.errstate(under="ignore"):
+        raise_high = valid & (high == np.nextafter(upper, 0.0))
+        lower_low = valid & (lower == np.nextafter(low, 0.0))
+    return raise_high, lower_low
 
 
 def _recent_sell_history(bars: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.DataFrame | None:
@@ -147,14 +163,20 @@ def _recent_sell_history(bars: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.D
     ).apply(pd.to_numeric, errors="coerce")
     high, low, close, volume = aligned.to_numpy(dtype=float).T
     prices = np.array([high, low, close])
+    positive = np.isfinite(prices).all(axis=0) & (prices > 0).all(axis=0)
+    raise_high, lower_low = _boundary_artifacts(high, low, close, close, positive)
+    normalized_high = np.where(raise_high, close, high)
+    normalized_low = np.where(lower_low, close, low)
     valid = (
-        np.isfinite(prices).all(axis=0) & (prices > 0).all(axis=0)
-        & (high >= close) & (close >= low) & (high <= float_info.max / len(sessions))
+        positive & (normalized_high >= close) & (close >= normalized_low)
+        & (normalized_high <= float_info.max / len(sessions))
     )
     if not valid[-1]:
         return None
     bad_rows = np.flatnonzero(~valid)
     start = bad_rows[-1] + 1 if bad_rows.size else 0
+    aligned["High"] = aligned["High"].mask(raise_high, aligned["Close"])
+    aligned["Low"] = aligned["Low"].mask(lower_low, aligned["Close"])
     aligned["Volume"] = aligned["Volume"].where(np.isfinite(volume) & (volume >= 0))
     return aligned.iloc[start:]
 
@@ -169,7 +191,7 @@ def _sell_coverage(bars: pd.DataFrame) -> tuple[bool, int]:
     # Prefer usable AVSL volume for a retry when it preserves HLC coverage.
     return has_avsl_history(bars), len(bars)
 
-def _history_issue(bars: pd.DataFrame, observed: pd.DatetimeIndex, sessions: pd.DatetimeIndex) -> str | None:
+def _coverage_issue(bars: pd.DataFrame, observed: pd.DatetimeIndex, sessions: pd.DatetimeIndex) -> str | None:
     if observed.empty:
         return "no_observations"
     if sessions[-1] not in observed:
@@ -180,31 +202,36 @@ def _history_issue(bars: pd.DataFrame, observed: pd.DatetimeIndex, sessions: pd.
         return "insufficient_indicator_history"
     if len(observed) < len(sessions):
         return "incomplete_52_week_history"
+    return None
 
-    return _value_issue(bars.reindex(sessions))
 
-
-def _value_issue(bars: pd.DataFrame) -> str | None:
+def _validate_values(bars: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
     try:
-        opens, highs, lows, closes, volume = bars.to_numpy(dtype=float).T
+        values = bars.to_numpy(dtype=float, copy=True)
     except (TypeError, ValueError, OverflowError):
-        return "invalid_ohlcv"
-    prices = np.array([opens, highs, lows, closes])
-    if not np.isfinite(prices).all() or (prices <= 0).any():
-        return "invalid_ohlc"
-    if (highs < np.maximum(opens, closes)).any() or (lows > np.minimum(opens, closes)).any():
-        return "inconsistent_ohlc"
+        return None, "invalid_ohlcv"
+    opens, highs, lows, closes, volume = values.T
+    prices = values[:, :4]
+    positive = np.isfinite(prices).all(axis=1) & (prices > 0).all(axis=1)
+    if not positive.all():
+        return None, "invalid_ohlc"
+    upper, lower = np.maximum(opens, closes), np.minimum(opens, closes)
+    raise_high, lower_low = _boundary_artifacts(highs, lows, upper, lower, positive)
+    highs[raise_high] = upper[raise_high]
+    lows[lower_low] = lower[lower_low]
+    if (highs < upper).any() or (lows > lower).any():
+        return None, "inconsistent_ohlc"
     if closes.max() > float_info.max / _minimum_indicator_rows():
-        return "indicator_overflow_risk"
+        return None, "indicator_overflow_risk"
 
     if not np.isfinite(volume).all() or (volume < 0).any():
-        return "invalid_volume"
+        return None, "invalid_volume"
     comparison_volume = volume[-StrategyConfig.MA_200_DAYS:]
     with np.errstate(over="ignore"):
         average_volume = comparison_volume.mean()
     if not np.isfinite(average_volume) or not (comparison_volume[1:] > average_volume).any():
-        return "no_usable_volume_comparisons"
-    return None
+        return None, "no_usable_volume_comparisons"
+    return pd.DataFrame(values, index=bars.index, columns=bars.columns), None
 
 
 def _download_batches(
