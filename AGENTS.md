@@ -267,7 +267,7 @@ with only a helper-level unit test.
 
 ## 7. Quality and CI
 
-Project runtime: Python 3.12+.
+Project runtime: regular-GIL CPython 3.14.
 
 Use existing dependencies and coding conventions.
 

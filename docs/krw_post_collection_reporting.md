@@ -43,7 +43,7 @@ prices. The dashboard labels the excess returns with the portfolio assumption.
 Offline flow revisions preserve N/A comparisons until a scheduled build with
 valid comparison inputs is published.
 
-## Report-only preview in the Python 3.12 image
+## Report-only preview in the reviewed application image
 
 Use a pinned image containing Stage D. Set `INPUT_COPY` to an absolute
 private directory containing copies of `broker_equity_snapshots.csv`,

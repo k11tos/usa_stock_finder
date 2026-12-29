@@ -29,7 +29,7 @@
 
 ## 🛠️ 기술 스택
 
-- **Python 3.12+**
+- **CPython 3.14 (regular GIL)**
 - **yfinance**: 주식 데이터 수집
 - **pandas/numpy**: 데이터 분석
 - **mojito**: 한국투자증권 API 연동

@@ -18,11 +18,11 @@ private. Avoid shell tracing and unfiltered inspect, Compose config and logs.
 
 ## 1. Inventory the existing service
 
-The recorded baseline is `breadpig` (Debian, aarch64, Python 3.11 on host),
-project `usa_stock_finder`, service/container `stock`, Python 3.12 in image,
+The historical Stage F inventory recorded `breadpig` (Debian, aarch64, Python 3.11 on host),
+with project `usa_stock_finder`, service/container `stock`, Python 3.12 in the image,
 and `~/Documents/home_service/usa_stock_finder`. The recorded file set was
 `docker-compose.yaml`, `compose.issue189-20261203-234105.yaml` and
-`compose.performance-krw.yaml`, in that order. Confirm the effective setup.
+`compose.performance-krw.yaml`, in that order. Confirm the effective setup. For the runtime migration of both consumers, see the [CPython 3.14 rollout](python_314_rollout.md).
 
 ```bash
 set -euo pipefail

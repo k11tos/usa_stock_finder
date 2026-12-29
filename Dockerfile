@@ -1,4 +1,4 @@
-FROM python:3.12-slim AS build
+FROM python:3.14.11-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS build
 WORKDIR /py_app
 COPY requirements.txt .
 # Optional build-only trust bundle for managed build environments; never baked in.
@@ -6,9 +6,9 @@ RUN --mount=type=secret,id=pip_ca_bundle \
     if [ -f /run/secrets/pip_ca_bundle ]; then export PIP_CERT=/run/secrets/pip_ca_bundle; fi; \
     pip install --no-cache-dir -r requirements.txt
 
-FROM python:3.12-slim
+FROM python:3.14.11-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 WORKDIR /py_app
-COPY --from=build /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
+COPY --from=build /usr/local/lib/python3.14/site-packages /usr/local/lib/python3.14/site-packages
 COPY . /py_app
 # Verify the final runtime layer, including transitive broker/Telegram imports.
 # Importing main does not invoke its guarded main() entrypoint or contact APIs.

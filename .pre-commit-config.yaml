@@ -123,10 +123,9 @@ repos:
     -   id: check-yaml
     -   id: check-added-large-files
 -   repo: https://github.com/psf/black
-    rev: 24.4.2
+    rev: 25.11.0
     hooks:
     - id: black
-      language_version: python3.12
       args: ["--line-length", "120"]
 - repo: https://github.com/myint/autoflake
   rev: v2.3.1
@@ -170,4 +169,4 @@ repos:
 #       files: \.py$
 
 default_language_version:
-  python: python3.12
+  python: python3.14

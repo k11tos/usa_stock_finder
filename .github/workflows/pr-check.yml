@@ -24,10 +24,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.14.11
         uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.14.11'
           cache: pip
 
       - name: Install dependencies
@@ -35,6 +35,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -r requirements_dev.txt
+          python -m pip check
 
       - name: Compile Python sources
         run: python -m compileall .
@@ -50,16 +51,17 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.14.11
         uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.14.11'
           cache: pip
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements_dev.txt
+          python -m pip check
 
       - name: Analyse Python code with pylint
         run: pylint $(git ls-files '*.py')
@@ -101,7 +103,7 @@ jobs:
       - name: Set up Python for the test harness
         uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.14.11'
 
       - name: Exercise KRW readiness in the runtime image without network
         run: |
@@ -118,3 +120,69 @@ jobs:
 
       - name: Verify dedicated KRW evidence binds and non-root publication
         run: bash tests/krw_evidence_mount_smoke.sh stock-readiness:ci
+
+  native-runtime-parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python for the test harness
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14.11'
+
+      - name: Build the native stock baseline, management baseline and candidate
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          git worktree add --detach "$RUNNER_TEMP/stock-baseline" 61b22d1d48193f3141840a0d94408c26f86261a0
+          git worktree add --detach "$RUNNER_TEMP/management-baseline" 7b13cbb67db465881f6d62043504ff2f30a303ee
+          docker build -t stock-parity:baseline "$RUNNER_TEMP/stock-baseline"
+          docker build -t stock-parity:management "$RUNNER_TEMP/management-baseline"
+          docker build -t stock-parity:candidate .
+
+      - name: Verify native development wheels and the cryptography backend
+        run: |
+          python -m venv "$RUNNER_TEMP/native-dev"
+          dev_python="$RUNNER_TEMP/native-dev/bin/python"
+          "$dev_python" -m pip install --only-binary=:all: -r requirements_dev.txt
+          "$dev_python" -m pip check
+          "$dev_python" -c 'from cryptography.hazmat.bindings.openssl.binding import Binding; assert Binding().lib.OpenSSL_version_num() > 0'
+
+      - name: Compare native runtimes with frozen fixtures
+        run: |
+          for image in baseline management candidate; do
+            docker run --rm -i --network none --read-only --tmpfs /tmp -e MPLCONFIGDIR=/tmp/mpl \
+              stock-parity:"$image" -B - < tests/python_runtime_smoke.py
+            docker run --rm --network none --read-only stock-parity:"$image" -B -m pip check
+            docker run --rm --network none --read-only stock-parity:"$image" -B -m pip freeze --all
+          done
+          python -m pip install --target "$RUNNER_TEMP/parity-test-deps" 'pytest>=9.2.0'
+          bash tests/compare_python_runtime.sh stock-parity:baseline stock-parity:candidate \
+            "$RUNNER_TEMP/parity-test-deps" "$RUNNER_TEMP/python-parity"
+          sha256sum "$RUNNER_TEMP"/python-parity/candidate/*.json
+
+      - name: Verify both mixed stock and management directions
+        run: |
+          bash tests/krw_evidence_mount_smoke.sh stock-parity:baseline stock-parity:candidate
+          bash tests/krw_evidence_mount_smoke.sh stock-parity:candidate stock-parity:management
+
+      - name: Upload synthetic runtime comparisons
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-parity-${{ matrix.machine }}
+          path: ${{ runner.temp }}/python-parity
