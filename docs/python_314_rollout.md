@@ -1,0 +1,27 @@
+# CPython 3.14 rollout for stock and KRW management
+
+This guide covers the two consumers of the shared application image for [issue #216](https://github.com/k11tos/usa_stock_finder/issues/216). Use the existing [production](production_rollout.md), [KRW readiness](krw_rollout_readiness.md), [operator management](krw_operator_rollout.md) and [evidence layout](krw_evidence_layout.md) procedures for details. Treat their recorded inventories and results as dated evidence.
+
+## Review and stage
+
+- Review the PR checks for both native architectures, the frozen comparison, and both directions of mixed-runtime evidence before authorizing any change. The stock baseline source is `61b22d1d48193f3141840a0d94408c26f86261a0`. The older management baseline is `7b13cbb67db465881f6d62043504ff2f30a303ee`.
+- The official regular-GIL `python:3.14.11-slim` image uses Debian Trixie. Its OCI index is `sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0`. AMD64 resolves to `sha256:8548aabd3961a19911cca28aabb3791b9301a018a99af27e5105b49db1b15b12`. ARM64 resolves to `sha256:078a9749779e596fb8de1df43eec3501f730393f537766141fddf557b376d179`.
+- Require separate approval for the main merge. Main publication pushes the application image and pulls its digest onto the Pi. After staging, record the publication run, OCI source revision, immutable application index and ARM64 platform identity. Match these against the approved release and confirm both existing container identities before their respective windows.
+- The recorded CPython 3.12.16 stock index is `sha256:b76de4f5ccc3e6ac47ea2ec6aba3eb0ef894f88c017602a1065ce78dad4463a7` with ARM64 image ID `sha256:828639c50e373192fd3b10285cceb5793894c6b112593a42abc82239478b4d98`. The management index is `sha256:c181a04a93fba61bdf153ae282cd8dfb06700bcbb55f8c94f21fe9992a0445d5` with image ID `sha256:f17f2913e8dcd2ff9dc8a7534a60a6c3861758bc14c8b67e206458ca6111deaf`. Re-inventory privately to confirm those identities before replacement. Retain both images locally and in a private, verified rollback archive through acceptance.
+- Before each approved window, pause only the reviewed stock cron entry and quiesce stock, management, CLI, evidence and report writers. Privately retain all four effective stock Compose layers in order, the separate management Compose project and proxy configuration, exact original and paused cron, redacted inventory for review and full private inspect evidence for recovery. Back up both image identities and the current ledger and journal together with observations, calendar, diagnostics, report history, tracking, portfolio and mount metadata. Verify backups by checksum and a restore rehearsal on private copies. Capture source paths, ownership, modes and the device/inode identities of shared lock files. Keep the dedicated evidence layout and the existing shared lock files in place throughout the runtime upgrade.
+
+## Stock window
+
+Use the existing project and all four verified Compose files, applying only the approved immutable image override. Use the [no-start replacement procedure](krw_rollout_readiness.md#4-approved-recreation-without-starting) for `stock`. Check that its entrypoint, command, created state, restart policy, effective environment, mounts and stock/management shared lock paths match the reviewed configuration. Compare evidence and output with the quiesced backup before restoring cron.
+
+Restore the exact reviewed weekday 20:00 Asia/Seoul entry, reconciling any unrelated cron edits. Leave confirmation of the next genuine scheduled run to its separate operator observation. Record scheduler launch and exit, expected safety/diagnostic status and private report freshness with the usual runbook. A successful synthetic comparison or no-start verification does not establish this scheduled-run result.
+
+## Management window
+
+Use the separate management project and apply the approved digest only to the continuous management service. Keep the service UID/GID, `network=none`, read-only root, dropped capabilities, no-new-privileges, and existing narrow observations, calendar, ledger, report, credential and socket mounts. After recreation, check private and unauthenticated proxy routes, the authorized read-only management page, existing report/history availability, socket ownership and service health. Compare evidence and journal state with the quiesced backup. Leave the nginx services, proxy mapping, credential and external flow data in place. Restore cron under the same compare-and-restore procedure if paused for this window.
+
+## Rollback and acceptance
+
+Each consumer can remain on its approved 3.12 digest while the other migrates after mixed-runtime signoff. If a gate fails, keep the affected writers quiesced and preserve current evidence before any recovery. Reapply the original digest in the affected consumer's original Compose layers and repeat its checks, using no-start creation for stock and verifying the private socket for management. Prefer image-only rollback with current evidence when its integrity and readability have been verified. If an evidence restore is needed, isolate and reconcile the complete ledger/journal pair and related private backup before authorization. Preserve the current evidence as a separate copy, especially any records entered after the original backup.
+
+Record stock no-start verification, management verification and the next scheduled stock run separately. Close both consumer rollout records before treating the runtime migration as complete.

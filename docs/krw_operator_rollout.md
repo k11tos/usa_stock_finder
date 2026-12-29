@@ -13,7 +13,7 @@ Image staging and CI alone leave F2 incomplete.
 
 ## F1 — Offline readiness
 
-From the reviewed checkout, use Python 3.12 with development dependencies and
+From the reviewed checkout, use CPython 3.14 with development dependencies and
 synthetic credentials. With Chromium and Node Playwright installed, confirm the
 browser tests are collected and executed. The dashboard test covers 390 px and
 1440 px, period switching and A4 PDF output. The web test checks the 390 px
