@@ -37,9 +37,6 @@ jobs:
           pip install -r requirements_dev.txt
           python -m pip check
 
-      - name: Verify the security tools' native dependency
-        run: python -c 'from cryptography.hazmat.bindings.openssl.binding import Binding; assert Binding().lib.OpenSSL_version_num() > 0'
-
       - name: Compile Python sources
         run: python -m compileall .
 
@@ -157,6 +154,14 @@ jobs:
           docker build -t stock-parity:management "$RUNNER_TEMP/management-baseline"
           docker build -t stock-parity:candidate .
 
+      - name: Verify native development wheels and the cryptography backend
+        run: |
+          python -m venv "$RUNNER_TEMP/native-dev"
+          dev_python="$RUNNER_TEMP/native-dev/bin/python"
+          "$dev_python" -m pip install --only-binary=:all: -r requirements_dev.txt
+          "$dev_python" -m pip check
+          "$dev_python" -c 'from cryptography.hazmat.bindings.openssl.binding import Binding; assert Binding().lib.OpenSSL_version_num() > 0'
+
       - name: Compare native runtimes with frozen fixtures
         run: |
           for image in baseline management candidate; do
@@ -168,6 +173,7 @@ jobs:
           python -m pip install --target "$RUNNER_TEMP/parity-test-deps" 'pytest>=9.2.0'
           bash tests/compare_python_runtime.sh stock-parity:baseline stock-parity:candidate \
             "$RUNNER_TEMP/parity-test-deps" "$RUNNER_TEMP/python-parity"
+          sha256sum "$RUNNER_TEMP"/python-parity/candidate/*.json
 
       - name: Verify both mixed stock and management directions
         run: |

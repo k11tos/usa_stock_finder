@@ -120,8 +120,8 @@ def test_stock_runtime_parity(daily, bars, monkeypatch, caplog):
         ("BUY", "UP", "2"),
         ("SELL", "STOP", "2"),
     ]
-    signals = Path("data/live/trade_signals.csv").read_text(encoding="utf-8")
-    accounts = Path("data/live/account_snapshots.csv").read_text(encoding="utf-8")
+    signals = Path("data/live/trade_signals.csv").read_bytes().decode("utf-8")
+    accounts = Path("data/live/account_snapshots.csv").read_bytes().decode("utf-8")
     write_evidence(
         "stock",
         {
@@ -225,7 +225,7 @@ def test_krw_runtime_parity(workflow, monkeypatch, tmp_path, capsys):
     pattern = ("performance_summary.json", "*.csv")
     paths = sorted({file for glob in pattern for file in root.rglob(glob)})
     assert any("history" in path.parts for path in paths)
-    write_evidence("krw", {str(path): path.read_text(encoding="utf-8") for path in paths})
+    write_evidence("krw", {str(path): path.read_bytes().decode("utf-8") for path in paths})
 
 
 def test_krw_diagnostics_runtime_parity(workflow, monkeypatch, capsys):
