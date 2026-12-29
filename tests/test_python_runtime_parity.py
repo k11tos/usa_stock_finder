@@ -25,9 +25,12 @@ from tests.test_krw_rollout_integration import (
     test_operator_rollout_through_scheduled_publication_and_web as exercise_krw,
 )
 from tests.test_krw_rollout_integration import test_reviewed_krw_rollout_workflow as exercise_reviewed_krw
-from tests.test_live_ohlcv_safety import AS_OF, _latest_drop
+from tests.test_krw_rollout_integration import workflow
+from tests.test_live_ohlcv_safety import AS_OF, _latest_drop, bars, daily
 from tools import krw_benchmarks, krw_flow_register, krw_flow_web, performance_report
 from trailing_stop import ObservedHoldingSnapshot
+
+__all__ = ["bars", "daily", "workflow"]
 
 
 class FixedDate(date):
